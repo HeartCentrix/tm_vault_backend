@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -45,7 +44,10 @@ import httpx
 from shared import provider_error
 from shared.graph_batch import BatchClient, BatchRequest
 from shared.provider_read import ProviderReadError
-from shared.restore_passes import ThrottlePasses, item_done, item_failed, job_resumed, restore_key, with_restore_key, retry_throttled
+from shared.restore_passes import (
+    ThrottlePasses, item_done, item_failed, job_resumed, restore_created_utc, restore_key,
+    with_restore_key, retry_throttled,
+)
 
 MODE_SEPARATE = "SEPARATE_FOLDER"
 MODE_OVERWRITE = "OVERWRITE"
@@ -178,13 +180,12 @@ class ContactRestoreEngine:
         # Separate-folder root. If the caller supplied a targetFolder we
         # use it verbatim (the UI already timestamps these). Only synthesize
         # our own "YYYY-MM-DD HH:MM" suffix when no name was provided, so
-        # back-to-back restores to the same root still get unique folders
-        # instead of collapsing into one.
+        # a resumed job finds the same folder even across midnight.
         if self.mode == MODE_SEPARATE:
             if _normalize_folder(separate_folder_root):
                 self._separate_root = _normalize_folder(separate_folder_root)
             else:
-                stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+                stamp = restore_created_utc().strftime("%Y-%m-%d %H:%M")
                 self._separate_root = f"{_SEPARATE_ROOT_DEFAULT}/{stamp}"
         else:
             self._separate_root = ""
@@ -209,15 +210,7 @@ class ContactRestoreEngine:
         async with self._folder_lock:
             if self._folder_cache_loaded:
                 return
-            try:
-                existing = await retry_throttled(lambda: self.graph.list_contact_folders(self.user_id))
-            except Exception as e:
-                # Non-fatal: restore still works for the default folder.
-                print(
-                    f"[{self.worker_id}] [CONTACT-RESTORE] list_contact_folders "
-                    f"failed for user={self.user_id}: {e}; assuming empty"
-                )
-                existing = []
+            existing = await retry_throttled(lambda: self.graph.list_contact_folders(self.user_id))
             # A reload (stale id / 409) drops nested entries too: they re-list on next use.
             self._folder_cache.clear()
             self._children_loaded.clear()
@@ -231,14 +224,9 @@ class ContactRestoreEngine:
         """Return the folder_id for ``path``, creating it if missing; a
         nested path ensures its parent first and creates the last level
         under it (``/contactFolders/{parent}/childFolders``).
-        Returns ``None`` when the caller should fall back to the default
-        Contacts folder (name empty, no permission, or a benign failure).
-
-        Error handling here is important — the earlier revision called
-        ``_load_folder_cache`` from inside the held ``_folder_lock`` on
-        create failure, which deadlocked because asyncio ``Lock`` is
-        non-reentrant. Classify and return instead of re-listing under
-        the lock."""
+        Only an empty path may use the default folder. A failure to
+        resolve a named destination must not redirect writes.
+        """
         if not path:
             return None
         await self._load_folder_cache()
@@ -247,72 +235,37 @@ class ContactRestoreEngine:
             return fid
         parent_path, _, name = path.rpartition("/")
         parent_id = await self._ensure_folder(parent_path) if parent_path else None
-        if parent_path and parent_id is None:
-            return None  # parent unavailable: default folder, as for a top-level failure
         async with self._folder_lock:
             if parent_id and parent_id not in self._children_loaded:
+                children = await retry_throttled(lambda: self.graph.list_contact_folders(
+                    self.user_id, parent_folder_id=parent_id))
+                for child in children:
+                    n = (child.get("displayName") or "").strip()
+                    if n:
+                        self._folder_cache[f"{parent_path}/{n}"] = child.get("id")
                 self._children_loaded.add(parent_id)
+            if path not in self._folder_cache:
                 try:
-                    for f in await retry_throttled(lambda: self.graph.list_contact_folders(
-                            self.user_id, parent_folder_id=parent_id)):
-                        n = (f.get("displayName") or "").strip()
-                        if n:
-                            self._folder_cache.setdefault(f"{parent_path}/{n}", f.get("id"))
-                except Exception as e:
-                    print(f"[{self.worker_id}] [CONTACT-RESTORE] listing children of "
-                          f"{parent_path!r} failed: {e}; assuming none")
-            # Double-check under the lock in case another task populated.
-            fid = self._folder_cache.get(path)
-            if fid is not None:
-                return fid
-            try:
-                created = await retry_throttled(lambda: (
-                    self.graph.create_contact_folder(self.user_id, name, parent_folder_id=parent_id)
-                    if parent_id else self.graph.create_contact_folder(self.user_id, name)))
-                fid = created.get("id")
-                self._folder_cache[path] = fid
-                return fid
-            except httpx.HTTPStatusError as e:
-                status = e.response.status_code if e.response is not None else 0
-                if status in (401, 403):
-                    # Tenant hasn't consented contactFolder write scope —
-                    # permanent for this user. Cache a negative result so
-                    # the rest of the batch falls back to the default
-                    # folder (or also fails there) without another
-                    # round-trip per task.
-                    self._folder_cache[path] = None
-                    print(
-                        f"[{self.worker_id}] [CONTACT-RESTORE] create_contact_folder "
-                        f"{path!r} denied (status={status}); falling back to default folder"
-                    )
-                    return None
-                if status == 409:
-                    # Race: another worker/session already created the
-                    # folder. Let the NEXT caller repopulate the cache;
-                    # this task falls back to default-folder for safety.
-                    self._folder_cache_loaded = False
-                    print(
-                        f"[{self.worker_id}] [CONTACT-RESTORE] create_contact_folder "
-                        f"{path!r} conflict (409); will refresh on next access"
-                    )
-                    return None
-                # Other HTTP errors (429/5xx): BatchClient retries at the
-                # subrequest layer; this path is only hit on a non-batch
-                # exception from create_contact_folder. Log and fall back.
-                print(
-                    f"[{self.worker_id}] [CONTACT-RESTORE] create_contact_folder "
-                    f"{path!r} http error {status}: {e}; falling back to default folder"
-                )
-                self._folder_cache[path] = None
-                return None
-            except Exception as e:
-                print(
-                    f"[{self.worker_id}] [CONTACT-RESTORE] create_contact_folder "
-                    f"{path!r} unexpected: {type(e).__name__}: {e}; "
-                    f"falling back to default folder"
-                )
-                self._folder_cache[path] = None
-                return None
+                    created = await retry_throttled(lambda: (
+                        self.graph.create_contact_folder(self.user_id, name, parent_folder_id=parent_id)
+                        if parent_id else self.graph.create_contact_folder(self.user_id, name)))
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code == 409:
+                        self._folder_cache_loaded = False
+                    raise
+                self._folder_cache[path] = created.get("id")
+            fid = self._folder_cache[path]
+            if not fid:
+                raise ValueError("Contact folder has no id")
+            return fid
+
+    async def _resolve_or_fail(self, task: _ContactTask) -> bool:
+        try:
+            await self._resolve_dest_folder(task)
+            return True
+        except Exception as exc:
+            self._record_failure(task, f"Contact folder unavailable: {type(exc).__name__}")
+            return False
 
     async def _resolve_dest_folder(self, task: _ContactTask) -> None:
         """Populate ``task.dest_folder_id`` based on mode + source folder."""
@@ -377,9 +330,10 @@ class ContactRestoreEngine:
         throttled: List[_ContactTask] = []
         photo_puts: List[tuple] = []
         wait_s = 1.0
-        for sub_id, resp in responses.items():
-            t = by_id.get(sub_id)
-            if t is None:
+        for sub_id, t in by_id.items():
+            resp = responses.get(sub_id)
+            if resp is None:
+                self._record_failure(t, "Missing contact batch response")
                 continue
             if 200 <= resp.status < 300:
                 self._record_created(t)
@@ -417,39 +371,46 @@ class ContactRestoreEngine:
 
         # Photos go on after the create, under the same mailbox gates.
         for t, new_id in photo_puts:
-            async with self._global_sem:
-                async with self._per_user_sem:
-                    ok = await restore_contact_photo(self.graph, self.user_id, new_id, t.item, self.worker_id)
-            if ok is False:
-                self._stats.photos_failed += 1
+            await self._put_photo(t, new_id)
 
         # Re-enqueue 404-bucket items via single-item batches so a stale
         # folder reference doesn't sink a full batch of 20.
         for t in retry_bucket:
-            await self._resolve_dest_folder(t)
-            await self._send_batch([t])
+            if await self._resolve_or_fail(t):
+                await self._send_batch([t])
         if throttled:
             await asyncio.sleep(min(wait_s, 120.0))
             await self._send_batch(throttled)
 
+    async def _put_photo(self, task, contact_id):
+        async with self._global_sem:
+            async with self._per_user_sem:
+                ok = await restore_contact_photo(self.graph, self.user_id, contact_id, task.item, self.worker_id)
+        if ok is False:
+            self._stats.photos_failed += 1
+            item_failed(task.item_id, task.external_id, task.display_name, "Contact photo restore failed")
+
     async def _skip_already_restored(self, tasks: List[_ContactTask]) -> List[_ContactTask]:
-        """Re-run of the job after a worker restart: the contacts its first run created are in their
-        folder, carrying their restore key. Count those created and return the rest to post."""
-        done: set = set()
-        for url in {self._build_sub_url(t) for t in tasks}:
-            try:
-                done |= await self.graph.list_restore_keys(url)
-            except Exception as e:
-                print(f"[{self.worker_id}] [CONTACT-RESTORE] resumed job: listing {url} failed "
-                      f"({type(e).__name__}: {e}); its contacts are posted again")
+        """Resume only after verifying the destination. A create can precede its photo PUT."""
+        by_folder = {}
+        for task in tasks:
+            by_folder.setdefault(self._build_sub_url(task), []).append(task)
         left = []
-        for t in tasks:
-            if restore_key(t.item_id) in done:
-                self._record_created(t)
-            else:
-                left.append(t)
-        print(f"[{self.worker_id}] [CONTACT-RESTORE] resumed job: {len(tasks) - len(left)} contacts "
-              f"already restored, {len(left)} to post", flush=True)
+        for url, group in by_folder.items():
+            try:
+                done = await retry_throttled(lambda: self.graph.list_restore_key_ids(url))
+            except Exception as exc:
+                for task in group:
+                    self._record_failure(task, f"Cannot verify restored contacts: {type(exc).__name__}")
+                continue
+            for task in group:
+                key = restore_key(task.item_id)
+                if key not in done:
+                    left.append(task)
+                else:
+                    self._record_created(task)
+                    if (getattr(task.item, "extra_data", None) or {}).get("photo") is not None:
+                        await self._put_photo(task, done[key])
         return left
 
     def _record_created(self, t: _ContactTask) -> None:
@@ -533,12 +494,8 @@ class ContactRestoreEngine:
                 item=it,
             ))
 
-        # Folder-ensure phase — dedupe by destination before calling Graph
-        # so we make at most one create per distinct destination.
-        resolves = []
-        for t in tasks:
-            resolves.append(self._resolve_dest_folder(t))
-        await asyncio.gather(*resolves, return_exceptions=True)
+        resolved = await asyncio.gather(*(self._resolve_or_fail(t) for t in tasks))
+        tasks = [t for t, ok in zip(tasks, resolved) if ok]
         self._stats.folders_ensured = sum(
             1 for v in self._folder_cache.values() if v is not None
         )

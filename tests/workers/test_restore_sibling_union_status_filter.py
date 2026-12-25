@@ -25,11 +25,12 @@ Pins:
   * the excluded set is exactly FAILED + PENDING_DELETION (IN_PROGRESS is
     deliberately allowed: a live sibling's already-written rows are still
     valid newest-wins candidates, matching snapshot-service);
-  * EVERY sibling union in the module carries the filter — the counting
-    assertion below fails if someone adds a fourth union without it.
+  * EVERY sibling union in the module carries the filter — the query
+    check below fails if someone adds another union without it.
 """
 from __future__ import annotations
 
+import ast
 import pathlib
 import re
 
@@ -38,12 +39,6 @@ _MAIN = (
     / "workers" / "restore-worker" / "main.py"
 )
 _SRC = _MAIN.read_text()
-
-# The sibling-union bound. Every occurrence marks one union that must be
-# status-filtered.
-_UNION_ANCHOR = "Snapshot.created_at <= picked.created_at,"
-_FILTER = "Snapshot.status.notin_(_SIBLING_EXCLUDED_STATES),"
-
 
 def test_excluded_states_are_exactly_failed_and_pending_deletion():
     m = re.search(
@@ -71,30 +66,31 @@ def test_excluded_states_are_exactly_failed_and_pending_deletion():
     )
 
 
+def test_each_reader_uses_the_same_resource_scoped_selection():
+    methods = {n.name: n for n in ast.walk(ast.parse(_SRC)) if isinstance(n, ast.AsyncFunctionDef)}
+    for name in ("fetch_snapshot_items", "count_snapshot_items", "stream_snapshot_items_by_group"):
+        calls = {n.func.id for n in ast.walk(methods[name])
+                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        assert {"_point_read", "_point_selection"} <= calls, name
+
+
 def test_every_sibling_union_is_status_filtered():
-    """Guards against a future union being added without the filter."""
-    unions = _SRC.count(_UNION_ANCHOR)
-    filtered = _SRC.count(_FILTER)
-    assert unions >= 3, (
-        f"expected at least the 3 known sibling unions, found {unions} — "
-        "did the anchor text change? update this test deliberately"
-    )
-    assert filtered == unions, (
-        f"{unions} sibling union(s) but only {filtered} status filter(s): "
-        "an unfiltered union lets FAILED/PENDING_DELETION rows shadow good "
-        "copies during restore"
-    )
-
-
-def test_filter_sits_inside_the_union_query_not_merely_nearby():
-    """A filter defined but applied in the wrong place would leave the
-    unions unprotected while still satisfying a naive substring count."""
-    for match in re.finditer(re.escape(_UNION_ANCHOR), _SRC):
-        # The filter must appear within the same select(...) call — i.e.
-        # before the where-clause closes a few lines later.
-        window = _SRC[match.end():match.end() + 200]
-        assert _FILTER in window, (
-            "a sibling union's created_at bound is not immediately "
-            "followed by the status filter inside the same query; the "
-            f"window was: {window[:160]!r}"
-        )
+    """The status condition must belong to the same WHERE as the time bound."""
+    queries = []
+    for call in ast.walk(ast.parse(_SRC)):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                and call.func.attr == "where"):
+            continue
+        predicates = {ast.unparse(arg) for arg in call.args}
+        if "Snapshot.created_at <= picked.created_at" in predicates:
+            queries.append(predicates)
+    assert queries, "expected the shared resource history query"
+    shared = 0
+    for predicates in queries:
+        if "Snapshot.created_at >= base.created_at" in predicates:
+            # Power BI reads only the settled chain from a base snapshot.
+            assert "Snapshot.status.in_(settled)" in predicates
+        else:
+            assert "Snapshot.status.notin_(_SIBLING_EXCLUDED_STATES)" in predicates
+            shared += 1
+    assert shared == 1, "all readers should use the shared sibling query"

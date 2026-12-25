@@ -319,8 +319,8 @@ async def test_the_cancelled_run_sweep_keeps_only_body_in_blob_mail_blobs(vault,
     async with vault.factory() as session:
         found = (await session.execute(text(_sweep_select_sql()), {"sid": old})).all()
     marker = (await vault.items(old))["AAMk-8"].blob_path
-    assert sorted(p for p, _ in found) == sorted(f"tier1/{r['external_id']}" for r in rows)
-    assert marker not in {p for p, _ in found}
+    assert sorted(p for p, *_ in found) == sorted(f"tier1/{r['external_id']}" for r in rows)
+    assert marker not in {p for p, *_ in found}
 
 
 # ------------------------------------------------------------------------------------------ S1

@@ -226,3 +226,35 @@ async def test_a_complete_full_contacts_walk_tombstones_contacts_it_no_longer_se
 
     monkeypatch.setenv("CONTACTS_RECORD_DELETIONS", "false")    # legacy switch: no tombstones at all
     assert await bw._unseen_contact_tombstones(snapshot, {"live"}) == []
+
+
+async def test_a_series_picked_by_hand_brings_its_changed_days_of_that_restore_point(db, monkeypatch):
+    """The changed days of a series are rows of their own: picked alone, the series came back without them, unsaid."""
+    _, worker = _readers(monkeypatch, db)
+    main = type(worker).__init__.__globals__
+    monkeypatch.setitem(main, "async_session_factory", db.factory)
+    rid, other = [await db.resource(models.ResourceType.USER_CALENDAR) for _ in range(2)]
+
+    async def day(sid, ext, subject, series="M"):
+        await db.item(sid, ext, "CALENDAR_EVENT", folder="Calendar/Calendar",
+                      metadata=_ev(ext, type="exception", seriesMasterId=series, subject=subject))
+    old, _ = await db.snapshot(rid, OK, item_count=1)
+    await db.item(old, "M", "CALENDAR_EVENT", folder="Calendar/Calendar", metadata=_ev("M", type="seriesMaster"))
+    await day(old, "moved", "first version")
+    await day(old, "undone", "changed back later")
+    await day(old, "foreign", "of another series", series="N")
+    picked, _ = await db.snapshot(rid, OK, item_count=1)
+    await day(picked, "moved", "second version")
+    await _tomb(db, picked, "undone", "CALENDAR_EVENT")
+    newer, _ = await db.snapshot(rid, OK, item_count=1)
+    await day(newer, "moved", "third version")
+    theirs, _ = await db.snapshot(other, OK, item_count=1)   # the same series in somebody else's calendar
+    await day(theirs, "theirs", "somebody else's")
+    async with db.factory() as session:
+        resource = await session.get(models.Resource, rid)
+        series = [i for i in await worker.fetch_snapshot_items(session, [str(picked)], []) if i.external_id == "M"]
+        message = {"snapshotIds": [str(picked), str(theirs)], "itemIds": [str(series[0].id)]}
+        found = await worker._changed_days_by_series(session, series, message, {})
+        whole = await worker._changed_days_by_series(session, series, {"snapshotIds": [str(picked)]}, {})
+    assert {k: [i.extra_data["raw"]["subject"] for i in v] for k, v in found.items()} == {"M": ["second version"]}
+    assert whole == {"M": []}      # nothing picked by hand: the rows in hand are all there are, no query

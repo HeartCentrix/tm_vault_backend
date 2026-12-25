@@ -215,6 +215,7 @@ async def test_a_deleted_site_needs_no_certificate(monkeypatch, certificate, mic
     ("/:X:/S/Team/T0ken", ["sites", "Team"]), ("/:w:/p/john/T0ken", ["personal", "john"]),
     ("/:x:/g/T0ken", []), ("/:x:/g/sites/Team/Sub/T0ken", ["sites", "Team", "Sub"]), ("/:x:/s/Team/Sub/T0ken", ["sites", "Team", "Sub"]),
     ("/personal/owner/_layouts/15/guestaccess.aspx?share=T0ken", ["personal", "owner"]),
+    ("/:fl:/g/contentstorage/CSP_1/T0ken", ["contentstorage", "CSP_1"]), ("/:fl:/g/contentstorage/T0ken", None),
     ("/:x:/q/owner/T0ken", None), ("/:x:/g/portal/x/T0ken", None), ("/:x:/s/../T0ken", None), ("/:x:/s/T0ken", None),
     ("/personal/owner/_layouts/15/guestaccess.aspx?docid=1&authkey=2", None),
 ])

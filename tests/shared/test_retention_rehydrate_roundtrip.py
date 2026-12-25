@@ -232,6 +232,9 @@ class _FakeSession:
             return _Result(self._snaps.get(rid, []))
         return _Result([])
 
+    def expunge(self, row):
+        pass
+
     async def commit(self):
         self.commits += 1
 
@@ -261,7 +264,7 @@ def _retention_decision(monkeypatch, snaps, policy=None, resource_status="ACTIVE
     res = _resource(pol.id, status=resource_status)
     deleted: Set[Any] = set()
 
-    async def _fake_delete(session, snap_ids, *, audit_events=None):
+    async def _fake_delete(session, snap_ids, *, audit_events=None, policy_context=None):
         deleted.update(snap_ids)
         return len(snap_ids)
 

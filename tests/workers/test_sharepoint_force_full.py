@@ -46,8 +46,14 @@ class Session:
     def add(self, row):
         self.added.append(row)
 
+    async def scalar(self, *args):
+        return True         # the run is not cancelled: it may move its cursor
+
     async def execute(self, statement, params=None):
         if params is not None:
+            if "permissions_unread" in str(statement):  # files whose permissions this run could not read: none
+                assert set(params) == {"sid", "drives"}
+                return SimpleNamespace(all=lambda: [])
             assert "FROM snapshot_partitions" in str(statement)
             assert set(params) == {"sid"}
             return SimpleNamespace(all=lambda: [])
@@ -154,7 +160,8 @@ async def test_provider_intake_on_populated_site(setup, monkeypatch, message, fo
             (f"{site}-{key}", None) for site in ("root", "subsite") for key in ("unchanged", "edited")
         }
         instance._copy_forward_sp_list_rows.assert_not_awaited()
-        instance._load_sharepoint_drive_deltas.assert_not_awaited()
+        # The table is read for the permissions an earlier run could not get; its cursors are not used (drive_reads above).
+        instance._load_sharepoint_drive_deltas.assert_awaited_once_with(resource.id)
     else:
         assert graph.drive_reads == {"root": "table-cursor", "subsite": "subsite-drive-cursor"}
         assert sorted(drive_items) == ["root-changed", "subsite-changed"]

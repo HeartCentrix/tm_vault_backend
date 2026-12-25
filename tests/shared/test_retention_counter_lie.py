@@ -160,6 +160,9 @@ class _FakeSession:
             return _FakeResult(self._snaps.get(rid, []))
         return _FakeResult([])
 
+    def expunge(self, row):
+        pass
+
     async def commit(self):
         self.commits += 1
 
@@ -170,7 +173,7 @@ def _run_enforce(monkeypatch, policies, resources, snaps_by_resource,
     decided to delete."""
     deleted: Set[Any] = set()
 
-    async def _fake_delete(session, snap_ids, *, audit_events=None):
+    async def _fake_delete(session, snap_ids, *, audit_events=None, policy_context=None):
         deleted.update(snap_ids)
         return len(snap_ids)
 
@@ -317,6 +320,8 @@ class _RecordingDeleteSession:
 
     async def execute(self, statement, params=None, *a, **kw):
         sql = str(statement)
+        if sql.startswith("SELECT DISTINCT reuse_chain_root_id"):
+            return _FakeResult([])      # no pointers
         if sql.strip().upper().startswith("SELECT"):
             self.guard_sql = sql
             return _FakeResult([(i,) for i in self._deletable])

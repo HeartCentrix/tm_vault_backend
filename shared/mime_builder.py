@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 from email.message import EmailMessage
+from email.parser import BytesParser
 from email.policy import SMTP
 from email.utils import encode_rfc2231, format_datetime, formataddr, parsedate_to_datetime
 from typing import AsyncIterator, Iterable, List, Optional
@@ -66,13 +67,7 @@ def _parse_date(value: Optional[str]):
             return None
 
 
-def build_eml(graph_msg: dict, attachments: Iterable[AttachmentRef]) -> bytes:
-    """Build a fully RFC 5322 compliant EML. Attachments are base64-encoded inline.
-
-    For streaming attachments use build_eml_streaming instead — this function
-    materializes attachment bytes in memory and is intended for tests or small
-    messages only.
-    """
+def _message_headers(graph_msg: dict) -> EmailMessage:
     msg = EmailMessage(policy=SMTP)
 
     msg["Subject"] = graph_msg.get("subject") or ""
@@ -99,6 +94,24 @@ def build_eml(graph_msg: dict, attachments: Iterable[AttachmentRef]) -> bytes:
         if name and value and name.lower() in {"in-reply-to", "references", "return-path", "received"}:
             msg[name] = value
 
+    return msg
+
+
+def _base64_chunks(data: bytes):
+    """57 bytes encode to a 76-character MIME line. Bound temporary copies."""
+    block = 57 * 1024
+    for start in range(0, len(data), block):
+        yield base64.encodebytes(data[start:start + block]).replace(b"\n", b"\r\n")
+
+
+def build_eml(graph_msg: dict, attachments: Iterable[AttachmentRef]) -> bytes:
+    """Build a fully RFC 5322 compliant EML. Attachments are base64-encoded inline.
+
+    For streaming attachments use build_eml_streaming instead — this function
+    materializes attachment bytes in memory and is intended for tests or small
+    messages only.
+    """
+    msg = _message_headers(graph_msg)
     body = graph_msg.get("body") or {}
     body_content = body.get("content") or ""
     body_type = (body.get("contentType") or "text").lower()
@@ -110,7 +123,10 @@ def build_eml(graph_msg: dict, attachments: Iterable[AttachmentRef]) -> bytes:
     else:
         msg.set_content(body_content, subtype="plain", charset="utf-8")
 
-    for att in attachments:
+    # Attach related images to the HTML alternative before ordinary files
+    # wrap the body in multipart/mixed. Keep the original Content-ID.
+    related = msg.get_body(preferencelist=("html", "plain"))
+    for att in sorted(attachments, key=lambda a: not a.inline):
         data = att.data_bytes
         if data is None:
             raise ValueError(
@@ -118,8 +134,16 @@ def build_eml(graph_msg: dict, attachments: Iterable[AttachmentRef]) -> bytes:
                 "use build_eml_streaming for streaming attachments."
             )
         maintype, _, subtype = (att.content_type or "application/octet-stream").partition("/")
-        msg.add_attachment(
+        add = related.add_related if att.inline else msg.add_attachment
+        if (maintype.lower(), subtype.lower()) == ("message", "rfc822"):
+            # Passing raw bytes to add_attachment base64-encodes the message,
+            # leaving a nested email that strict MIME readers cannot open.
+            add(BytesParser(policy=SMTP).parsebytes(data), filename=att.name, cte="8bit")
+            continue
+        add(
             data,
+            disposition="inline" if att.inline else "attachment",
+            cid=f"<{att.content_id.strip('<>')}>" if att.content_id else None,
             maintype=maintype or "application",
             subtype=subtype or "octet-stream",
             filename=att.name,
@@ -145,6 +169,8 @@ def _inline_attachment_refs(attachments) -> List[AttachmentRef]:
                 name=a.get("name") or "attachment",
                 content_type=a.get("contentType") or "application/octet-stream",
                 data_bytes=base64.b64decode(cb),
+                inline=bool(a.get("isInline")),
+                content_id=a.get("contentId") or a.get("contentID"),
             ))
         except Exception:
             continue
@@ -174,20 +200,10 @@ async def build_eml_streaming(
     """Stream EML bytes chunk-by-chunk. Attachments with a `data_stream` are
     base64-encoded on the fly — no attachment materializes fully in RAM."""
 
-    headers_msg = EmailMessage(policy=SMTP)
-    headers_msg["Subject"] = graph_msg.get("subject") or ""
-    sender = graph_msg.get("from") or graph_msg.get("sender") or {}
-    headers_msg["From"] = _format_addr(sender)
-    headers_msg["To"] = _format_addr_list(graph_msg.get("toRecipients"))
-    cc = _format_addr_list(graph_msg.get("ccRecipients"))
-    if cc:
-        headers_msg["Cc"] = cc
-    sent = _parse_date(graph_msg.get("sentDateTime") or graph_msg.get("receivedDateTime"))
-    if sent:
-        headers_msg["Date"] = format_datetime(sent)
-    imi = graph_msg.get("internetMessageId")
-    if imi:
-        headers_msg["Message-ID"] = imi
+    headers_msg = _message_headers(graph_msg)
+    refs = list(attachments)
+    inline = [a for a in refs if a.inline]
+    regular = [a for a in refs if not a.inline]
 
     import uuid as _uuid
     boundary = f"----=_Part_{_uuid.uuid4().hex}"
@@ -209,47 +225,65 @@ async def build_eml_streaming(
     body_type = (body.get("contentType") or "text").lower()
     ctype = "text/html" if body_type == "html" else "text/plain"
 
+    body_boundary = boundary
+    if inline:
+        body_boundary = f"----=_Related_{_uuid.uuid4().hex}"
+        yield (f"--{boundary}\r\n"
+               f'Content-Type: multipart/related; boundary="{body_boundary}"\r\n\r\n').encode("ascii")
     yield (
-        f"--{boundary}\r\n"
+        f"--{body_boundary}\r\n"
         f"Content-Type: {ctype}; charset=utf-8\r\n"
         f"Content-Transfer-Encoding: base64\r\n\r\n"
     ).encode("ascii")
-    yield base64.b64encode(body_content) + b"\r\n"
-
-    for att in attachments:
-        maintype_sub = att.content_type or "application/octet-stream"
-        # message/rfc822 (mail-in-mail) MUST NOT be base64-encoded — RFC 2046
-        # §5.2.1 permits only 7bit/8bit/binary for message/* parts, and base64
-        # here makes strict parsers (incl. eDiscovery tooling) drop the nested
-        # email. Emit the nested .eml bytes verbatim under 8bit. All other
-        # content types keep the base64 path exactly as before.
-        is_message = maintype_sub.lower().startswith("message/")
-        cte = "8bit" if is_message else "base64"
-        yield (
-            f"--{boundary}\r\n"
-            f"Content-Type: {maintype_sub}\r\n"
-            f"Content-Transfer-Encoding: {cte}\r\n"
-            f"{_disposition(att)}\r\n"
-        ).encode("ascii", "replace")
-
-        if att.data_bytes is not None:
-            yield (att.data_bytes if is_message else base64.b64encode(att.data_bytes)) + b"\r\n"
-        elif att.data_stream is not None:
-            if is_message:
-                async for chunk in att.data_stream:
-                    yield chunk
-                yield b"\r\n"
-            else:
-                buf = bytearray()
-                async for chunk in att.data_stream:
-                    buf.extend(chunk)
-                    cut = (len(buf) // 57) * 57
-                    if cut:
-                        yield base64.b64encode(bytes(buf[:cut])) + b"\r\n"
-                        del buf[:cut]
-                if buf:
-                    yield base64.b64encode(bytes(buf)) + b"\r\n"
-        else:
-            raise ValueError(f"AttachmentRef {att.name} has no data")
-
+    for block in _base64_chunks(body_content):
+        yield block
+    for att in inline:
+        async for part in _attachment_parts(body_boundary, att):
+            yield part
+    if inline:
+        yield f"--{body_boundary}--\r\n".encode("ascii")
+    for att in regular:
+        async for part in _attachment_parts(boundary, att):
+            yield part
     yield f"--{boundary}--\r\n".encode("ascii")
+
+
+async def _attachment_parts(boundary: str, att: AttachmentRef) -> AsyncIterator[bytes]:
+    maintype_sub = att.content_type or "application/octet-stream"
+    # message/rfc822 (mail-in-mail) MUST NOT be base64-encoded — RFC 2046
+    # §5.2.1 permits only 7bit/8bit/binary for message/* parts, and base64
+    # here makes strict parsers (incl. eDiscovery tooling) drop the nested
+    # email. Emit the nested .eml bytes verbatim under 8bit.
+    is_message = maintype_sub.lower().startswith("message/")
+    cte = "8bit" if is_message else "base64"
+    yield (
+        f"--{boundary}\r\n"
+        f"Content-Type: {maintype_sub}\r\n"
+        f"Content-Transfer-Encoding: {cte}\r\n"
+        f"{_disposition(att)}\r\n"
+    ).encode("ascii", "replace")
+
+    if att.data_bytes is not None:
+        if is_message:
+            yield att.data_bytes + b"\r\n"
+        else:
+            for block in _base64_chunks(att.data_bytes):
+                yield block
+    elif att.data_stream is not None:
+        if is_message:
+            async for chunk in att.data_stream:
+                yield chunk
+            yield b"\r\n"
+        else:
+            buf = bytearray()
+            async for chunk in att.data_stream:
+                buf.extend(chunk)
+                cut = (len(buf) // 57) * 57
+                if cut:
+                    for block in _base64_chunks(buf[:cut]):
+                        yield block
+                    del buf[:cut]
+            if buf:
+                yield base64.b64encode(bytes(buf)) + b"\r\n"
+    else:
+        raise ValueError(f"AttachmentRef {att.name} has no data")

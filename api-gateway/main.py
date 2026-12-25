@@ -4,6 +4,7 @@ import logging
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,6 +18,7 @@ from shared.storage.startup import startup_router, shutdown_router
 
 import sys as _sys, pathlib as _pl
 _sys.path.insert(0, str(_pl.Path(__file__).parent))  # make `routes` importable
+from shared.audit_middleware import AuditMiddleware
 from routes import admin_storage  # noqa: E402
 
 
@@ -59,7 +61,9 @@ GATEWAY_LIMITS = httpx.Limits(max_keepalive_connections=20, max_connections=100)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.http_client = httpx.AsyncClient(timeout=GATEWAY_TIMEOUT, limits=GATEWAY_LIMITS)
+    # One client for everybody: it keeps no cookies, they belong to the browser that sends them.
+    app.state.http_client = httpx.AsyncClient(timeout=GATEWAY_TIMEOUT, limits=GATEWAY_LIMITS,
+                                              cookies=CookieJar(DefaultCookiePolicy(allowed_domains=())))
     await startup_router()
     try:
         yield
@@ -70,6 +74,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="TM Vault API Gateway", version="1.0.0", lifespan=lifespan)
 app.include_router(admin_storage.router)
+# Proxied routes already emit in the downstream services.
+app.add_middleware(AuditMiddleware, service_name="api-gateway", only_prefix="/api/admin/storage/")
 
 # CORS
 app.add_middleware(
@@ -422,7 +428,6 @@ async def vm_volume_download(request: Request):
 @app.get("/api/v1/jobs/restore/history")
 @app.post("/api/v1/jobs/export")
 @app.get("/api/v1/jobs/export/{job_id}/status")
-@app.get("/api/v1/exports/{job_id}/download")
 @app.get("/api/v1/exports/{job_id}/download")
 @app.get("/api/v1/jobs/export/{job_id}/download")
 async def restore(request: Request):

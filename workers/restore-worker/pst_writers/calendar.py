@@ -15,9 +15,15 @@ cancelled ones). Children whose master is not in the group stay skipped.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
+import sqlite3
 import sys
+import tempfile
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 _HERE = os.path.dirname(__file__)
@@ -28,6 +34,61 @@ if _WORKER not in sys.path:
 from .base import IntentionalSkip, PstWriterBase  # noqa: E402
 
 logger = logging.getLogger(__name__)
+
+
+class CalendarSeriesSpool:
+    """Join interleaved calendar rows before splitting a PST into parts.
+
+    A child can arrive before or after the master, even in another batch.
+    Keep only the next complete series in memory during playback. The
+    database is private to this export and discarded on every exit.
+    """
+
+    def __init__(self, stack, workdir):
+        folder = stack.enter_context(tempfile.TemporaryDirectory(dir=workdir.parent))
+        self.db = stack.enter_context(closing(sqlite3.connect(Path(folder) / "series.db")))
+        self.db.executescript("""
+            CREATE TABLE masters (resource TEXT, series TEXT, data TEXT);
+            CREATE TABLE children (resource TEXT, series TEXT, data TEXT);
+            CREATE INDEX by_series ON children(resource, series);
+        """)
+
+    def add(self, resource, item, raw):
+        parent = raw.get("seriesMasterId")
+        if parent:
+            child = raw if raw.get("type") == "exception" else {
+                "originalStart": raw.get("originalStart") or raw.get("start")
+            }
+            self.db.execute("INSERT INTO children VALUES (?, ?, ?)", (resource, parent, json.dumps(child)))
+        else:
+            data = json.dumps({
+                "snapshot_id": str(item.snapshot_id), "external_id": item.external_id,
+                "folder_path": item.folder_path, "name": getattr(item, "name", None),
+                "item_type": "CALENDAR_EVENT", "extra_data": {"raw": raw},
+            })
+            self.db.execute("INSERT INTO masters VALUES (?, ?, ?)", (resource, raw["id"], data))
+
+    def masters(self):
+        for resource, series, data in self.db.execute("SELECT * FROM masters ORDER BY rowid"):
+            item = SimpleNamespace(**json.loads(data))
+            children = self.db.execute(
+                "SELECT data FROM children WHERE resource=? AND series=? ORDER BY rowid",
+                (resource, series),
+            )
+            item.content_size = len(data)
+            raw = item.extra_data["raw"]
+            exceptions, occurrences = [], []
+            for (payload,) in children:
+                item.content_size += len(payload)
+                child = json.loads(payload)
+                if child.get("type") == "exception":
+                    exceptions.append(child)
+                elif child.get("originalStart"):
+                    occurrences.append(child["originalStart"])
+            if exceptions or occurrences:
+                raw["_exceptions"] = exceptions
+                raw["_occurrences"] = occurrences
+            yield item
 
 
 class CalendarPstWriter(PstWriterBase):
@@ -45,9 +106,7 @@ class CalendarPstWriter(PstWriterBase):
 
     @staticmethod
     def _index_series_children(items) -> dict:
-        """Series children (raw) by master id, so each master collects its own.
-        ponytail: a group flushed in parts can split a master from its
-        children; those children then stay out like orphans."""
+        """Index children for bulk callers. Streaming already folded them."""
         children: dict = {}
         for item in items:
             extra = getattr(item, "extra_data", None) or {}

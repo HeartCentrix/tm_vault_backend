@@ -663,3 +663,20 @@ def test_mail_folder_real_error_still_fails_its_messages_once(monkeypatch, no_wa
     assert (summary["created"], summary["failed"]) == (0, 2)
     assert all(i["reason"].startswith("folder_unavailable") for i in summary["items"]), summary["items"]
     assert len(calls) == 1 and no_waits == []          # not retried, not deferred
+
+
+def test_group_profile_recovery_preserves_access_and_reports_owner_review():
+    from unittest.mock import AsyncMock
+    main = _worker_module()
+    worker, session, items, _, resource = _calendar_setup(main, [], rtype="M365_GROUP")
+    graph = SimpleNamespace(GRAPH_URL="https://graph.invalid", _patch=AsyncMock())
+    worker.get_graph_client = AsyncMock(return_value=graph)
+    items[0].item_type = "GROUP_PROFILE"
+    items[0].extra_data = {"raw": {"displayName": "Recovered", "mailEnabled": True,
+                                   "securityEnabled": False, "description": None}}
+    items[1].item_type = "GROUP_OWNER"
+    result = asyncio.run(worker.restore_in_place(session, items, {}, {}))
+    assert (result["restored_count"], result["failed_count"]) == (1, 1)
+    assert any("membership" in note for note in result["manual_actions"])
+    graph._patch.assert_awaited_once_with(f"{graph.GRAPH_URL}/groups/{resource.external_id}",
+                                          {"displayName": "Recovered"})

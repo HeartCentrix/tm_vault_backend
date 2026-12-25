@@ -120,6 +120,7 @@ html, body {
   font-style: italic;
 }
 
+.chat-subject { margin: 0 0 6px; font-size: 1.1em; overflow-wrap: anywhere; }
 .chat-body {
   font-size: 14px;
   line-height: 1.5;
@@ -153,6 +154,24 @@ html, body {
 .chat-quote-body {
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.chat-card {
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 6px 10px;
+  margin-top: 8px;
+  font-size: 13px;
+  color: #334155;
+}
+.chat-card-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+}
+.chat-card-line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .chat-deleted {
@@ -245,3 +264,12 @@ html, body {
   @page { size: A4; margin: 15mm; }
   .thread-header h1 { font-size: 14pt; }
 }
+
+.message-index { padding-left: 2.5em; }
+.message-index li { color: #64748b; border-bottom: 1px solid #e2e8f0; }
+.message-index a { display: block; padding: 12px; color: #334155; text-decoration: none; overflow-wrap: anywhere; }
+.message-index a:hover, .message-index a:focus { background: #eef2ff; }
+.message-index a > span:last-child { display: block; }
+.message-index strong, .back { color: #4338ca; }
+.chat-body pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-body table { display: block; overflow-x: auto; }

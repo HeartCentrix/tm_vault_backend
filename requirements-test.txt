@@ -29,8 +29,15 @@ greenlet==3.5.6
 # Actual chat ZIP tests import the export renderer (match its runtime pins).
 bleach==6.1.0
 Jinja2==3.1.3
+# Exercise the restore worker memory monitor during mail exports.
+psutil==7.2.2
 
 # --- test tooling ---
+# Read generated PSTs independently and build the bundled converter.
+# The build also needs a C++ compiler and make on Linux.
+libpff-python==20261030
+cmake==4.5.1
+
 # asyncio_mode = auto in pytest.ini, so pytest-asyncio is mandatory.
 pytest>=8.0
 pytest-asyncio>=0.23

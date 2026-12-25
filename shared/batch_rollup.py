@@ -27,11 +27,12 @@ import json
 import re
 from collections import Counter
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+from uuid import UUID
 
 from shared.chat_catalogue_identity import EXCLUSION_EXAMPLES, EXCLUSION_LABEL, exclusion_text
 from shared.copy_workflow import pending_copy_sql
-from shared.exclusion_side import (BACKUP, UNCLASSIFIED, by_side, by_unit, chat_gap_side, chat_gap_text, count_key, exclusion_side,
+from shared.exclusion_side import (BACKUP, MICROSOFT, UNCLASSIFIED, by_side, by_unit, chat_gap_side, chat_gap_text, count_key, exclusion_side,
                                    reason_label, status_in, summary_sentence, with_full_answers)
 
 from sqlalchemy import text
@@ -49,6 +50,11 @@ from sqlalchemy import text
 _ALLOWED_OPERATIONS = frozenset(
     {"BACKUP", "RESTORE", "EXPORT", "DISCOVERY", "DELETE"}
 )
+
+
+# The storage switch cancelled this job (``j``) and queued it again in the same batch (storage_toggle_worker/drain.py):
+# nobody cancelled the run, and the second job says how it ended.
+_STARTED_AGAIN = "(j.status::text = 'CANCELLED' AND COALESCE(j.retry_reason, '') LIKE 'aborted_by_toggle_%')"
 
 
 @dataclass
@@ -139,6 +145,17 @@ class RollupCounts:
     # horizon (48h). Defaults True (conservative: unknown age behaves
     # like a fresh batch and keeps the anti-flicker wedge).
     batch_recent: bool = True
+    # Backups this run was to make: its jobs' resources and the children that never got a job. Only for the text of a
+    # cancelled run (shape_batch_row); its unfinished snapshots are deleted, so snap_total forgets them.
+    planned: int = 0
+    # Durable fallback if retention has removed snapshot-level warning evidence.
+    partial_jobs: int = 0
+    failed_jobs: int = 0
+
+
+# DECISION D2 (akshat-integration-be.md). A run whose incomplete backups were deleted by retention. False: "Done", as on
+# master. True: keeps its warning (shown as Partial) from the job rows, as on dev-ak.
+WARN_FROM_JOBS = False
 
 
 def derive_batch_status(
@@ -155,8 +172,8 @@ def derive_batch_status(
     pruned by the SLA retention policy — a succeeded backup whose restore
     point aged out, NOT a failure.
 
-    ``warnings`` is non-None only when status == "Done" and at least
-    one child snapshot landed in PARTIAL or FAILED. Shape:
+    ``warnings`` is non-None only when status == "Done" or "Canceled" and
+    at least one child snapshot landed in PARTIAL or FAILED. Shape:
 
         {"partial": N, "failed": M}
     """
@@ -192,14 +209,26 @@ def derive_batch_status(
     # arbitrated by any_tier2_jobs below instead: drift is ignored, a
     # genuinely lost fan-out surfaces as a warning — never as a wedge,
     # and never as a silent clean Done.
+    #
+    # A cancelled batch waits for (a) and (b) only: nobody reads the parts of
+    # a stopped snapshot or starts the children that are missing.
     if (
         not r.all_jobs_terminal
         or r.snap_pending > 0
-        or r.parts_pending > 0
-        or (r.missing_t2 > 0 and r.batch_recent)
-        or r.discovery_pending
+        or (not r.any_cancelled and (
+            r.parts_pending > 0
+            or (r.missing_t2 > 0 and r.batch_recent)
+            or r.discovery_pending))
     ):
         return ("In Progress", None)
+
+    # 1.1 Cancelled, whatever had finished before: those backups are kept, and
+    # the row's text says how many and how many resources were not backed up.
+    # "Done" would hide that somebody stopped the run. The chip names only
+    # backups that are partial, or had failed, on their own.
+    if r.any_cancelled:
+        gaps = (r.snap_done or r.snap_partial) and (r.snap_partial or r.snap_failed)
+        return ("Canceled", {"partial": r.snap_partial, "failed": r.snap_failed} if gaps else None)
 
     # Past-horizon fan-out audit: expected children exist but NO Tier-2
     # job ever spawned in this batch — the fan-out trigger was lost
@@ -221,19 +250,25 @@ def derive_batch_status(
     # are the durable record -- trust them. A batch that genuinely
     # never wrote anything still fails below: its jobs are FAILED /
     # CANCELLED, never COMPLETED.
+    # Count snapshot warnings when available. Never add the same work's
+    # job and snapshot counts together. With no surviving warnings, use
+    # the durable terminal jobs rather than claiming clean completion.
+    # A FAILED job counts only when no snapshot is left at all: beside
+    # clean snapshots it is an attempt a later job of the run made good.
+    partial, failed = r.snap_partial, r.snap_failed + missing_unspawned
+    if not partial and not failed:
+        partial, failed = (r.partial_jobs, 0 if r.snap_total else r.failed_jobs) if WARN_FROM_JOBS else (0, 0)
+    warnings = {"partial": partial, "failed": failed} if partial or failed else {}
+    if r.skipped_no_license:
+        warnings["skipped_no_license"] = r.skipped_no_license
+
     if r.snap_total == 0:
+        if r.any_job_completed:
+            return ("Done", warnings or None)
         if r.skipped_no_license > 0 and not r.any_job_failed and not missing_unspawned:
             return ("Done", {"skipped_no_license": r.skipped_no_license})
-        if r.any_job_completed:
-            return ("Done", None)
-        if r.any_cancelled:
-            return ("Canceled", None)
         return ("Failed", None) if r.any_job_failed else ("Expired", None)
 
-    # 2. Cancellation: if operator cancelled and NOTHING got persisted,
-    # show Canceled. If some snapshots completed before the cancel
-    # landed, treat those as a partial-success backup so the operator
-    # can still see (and recover) what we managed to capture.
     # 1.6 Deferred-only: every snapshot in this batch is a
     # `skipped_concurrent` placeholder. Nothing broke and nothing was
     # captured — another run still held the resource's lease. Without
@@ -255,8 +290,6 @@ def derive_batch_status(
         )
 
     has_successes = r.snap_done > 0 or r.snap_partial > 0
-    if r.any_cancelled and not has_successes:
-        return ("Canceled", None)
 
     # 3. No successes at all. Distinguish a genuine failure from a batch whose
     #    snapshots were later pruned by the SLA retention policy:
@@ -281,17 +314,8 @@ def derive_batch_status(
             return ("Expired", None)
         return ("Failed", None)
 
-    # 4. Mixed outcome → Done with warnings chip. Cancellation that
-    # landed AFTER some snapshots completed is also a "not-clean" Done
-    # — we surface a warning so the operator sees the truncation even
-    # if every committed snapshot itself was clean. Missing fan-out counts
+    # 4. Mixed outcome → Done with warnings chip. Missing fan-out counts
     # as failed; license skips remain a separate informational count.
-    warnings: Dict[str, int] = {}
-    if r.snap_partial > 0 or r.snap_failed > 0 or r.any_cancelled or missing_unspawned > 0:
-        warnings["partial"] = r.snap_partial
-        warnings["failed"] = r.snap_failed + missing_unspawned
-    if r.skipped_no_license > 0:
-        warnings["skipped_no_license"] = r.skipped_no_license
     return ("Done", warnings or None)
 
 
@@ -345,8 +369,15 @@ def job_partial_sql(job_expr: str) -> str:
             "AND ps.status::text IN ('PARTIAL','FAILED'))")
 
 
-SNAPSHOT_REASON_SQL = ("COALESCE(ps.extra_data->>'failure_reason', ps.extra_data->>'degraded_reason', "
-                       "ps.extra_data->>'error')")
+SNAPSHOT_REASON_SQL = "COALESCE(" + ", ".join(
+    f"NULLIF(btrim(ps.extra_data->>'{key}'), '')"
+    for key in ("failure_reason", "degraded_reason", "partial_reason", "error")
+) + ")"
+
+# Keep one bounded example in the existing aggregate, without collecting a
+# second array of snapshot metadata or looking up every job separately.
+PARTIAL_REASON_SQL = (f"min(left({SNAPSHOT_REASON_SQL.replace('ps.', 's.')}, 300)) "
+                      "FILTER (WHERE s.status::text IN ('PARTIAL','FAILED')) AS partial_reason")
 
 # What the Activity drilldown needs of a settled snapshot's extra_data to say WHY it is PARTIAL/FAILED, per folder
 # and per chat (TM: "a reason per chat and per folder behind every Partial status"), and what a run of any result
@@ -358,7 +389,7 @@ SNAPSHOT_ISSUE_SQL = (
     "'source_exclusions', x->'chat_source_exclusions', 'archive_provider_gaps', x->'archive_provider_gaps', "
     "'mail_source_exclusions', x->'mail_source_exclusions', 'archive_items', x->'archive_folder_diagnostics'->'items', "
     "'attachment_links', x->'attachment_links', 'group_post_attachments', x->'group_post_attachments', "
-    "'no_mailbox', x->'no_mailbox', 'mail_folder_gaps', x->'mail_folder_gaps', 'chats', (SELECT jsonb_agg(jsonb_build_object("
+    "'no_mailbox', x->'no_mailbox', 'mail_folder_gaps', x->'mail_folder_gaps', 'capture_gaps', x->'capture_gaps', 'chats', (SELECT jsonb_agg(jsonb_build_object("
     "'incomplete', CASE WHEN ps.status::text <> 'COMPLETED' THEN v->'incomplete_chats' END, "
     "'incomplete_count', CASE WHEN ps.status::text <> 'COMPLETED' THEN v->'incomplete_chat_count' END, "
     "'inaccessible', v->'inaccessible_chats', 'fallback', v->'export_fallback_chats', "
@@ -391,7 +422,7 @@ def _issue_of(status: str, extra: Dict[str, Any]) -> Dict[str, Any]:
             "source_exclusions": extra.get("chat_source_exclusions"),
             "archive_items": diagnostics.get("items") if isinstance(diagnostics, dict) else None, "chats": chats or None,
             **{key: extra.get(key) for key in ("archive_provider_gaps", "mail_source_exclusions", "attachment_links",
-                                               "group_post_attachments", "no_mailbox", "mail_folder_gaps")}}
+                                               "group_post_attachments", "no_mailbox", "mail_folder_gaps", "capture_gaps")}}
 
 
 def left_out_sql(doc: str) -> str:
@@ -399,7 +430,7 @@ def left_out_sql(doc: str) -> str:
     backup (snapshot_issue_details; a kept link and a chat saved from the Teams export are in it). Never an error."""
     return f"""jsonb_path_exists({doc}, '$ ? (@.chat_source_exclusions > 0
         || exists(@.archive_provider_gaps.*) || exists(@.mail_source_exclusions.*)
-        || exists(@.mail_attachments_skipped.* ? (@ > 0)) || exists(@.no_mailbox)
+        || exists(@.mail_attachments_skipped.* ? (@ > 0)) || exists(@.no_mailbox) || exists(@.capture_gaps.*)
         || exists(@.archive_folder_diagnostics.items[*]) || exists(@.group_post_attachments.refused[*])
         || exists(@.attachment_links.keyvalue() ? (@.key <> "stored" && @.key <> "left"))
         || exists(@.chat_catalogue_scopes.*.inaccessible_chats[*])
@@ -600,6 +631,32 @@ def _archive_item_rows(items, breakdown):
                    paths=folders.get(i.get("kind"), ()), **_provider_error(i)) for i in items or () if isinstance(i, dict)]
 
 
+_PART_REASON = {BACKUP: "Not read or not stored by this run; the next backup asks for these parts again",
+                MICROSOFT: "Microsoft refuses these parts, or no longer has them; later backups ask for them again"}
+
+
+# Reasons that say more than their side. A drive file is asked for when Microsoft lists it as changed, not by every backup.
+_PART_SAYS = {
+    "malware": "Microsoft flagged these files as malware and does not let them be downloaded; asked for again when they change",
+    "permissions_unreadable": "The files are stored. Microsoft answered for their sharing permissions with the same server error on several "
+                              "backups over at least two days; asked for again when they change",
+    "too_large": "Larger than the limit of this backup (CHAT_HOSTED_CONTENT_MAX_BYTES); not stored",
+    "not_supported": "This backup does not store this kind of content",
+    "permission_missing": "The backup app has no permission for these parts. An administrator can grant it; later backups then read them",
+    "power_bi_admin_setting": "Microsoft gives permissions and lineage only through its admin API, which is closed to the backup app. A Power BI "
+                              "administrator can open it with the tenant setting \"Service principals can access read-only admin APIs\"",
+    "no_download": "Microsoft lists these files but offers no download for them; asked for again when they change",
+}
+
+
+def _part_rows(gaps):
+    """shared/capture_gaps: parts of a workload, by name."""
+    rows = [_noted(kind, None, g.get("count"), missing=g.get("count"), examples=(g.get("names") or ())[:EXCLUSION_EXAMPLES],
+                   **_provider_error(g)) for kind, g in sorted(gaps.items()) if isinstance(g, dict)] if isinstance(gaps, dict) else []
+    return [{**row, "reason": _PART_SAYS.get(row["kind"]) or _PART_REASON.get(row["side"], "Microsoft's answer for these parts does not prove a cause; later backups ask for them again")}
+            for row in rows]
+
+
 def _archive_gaps(breakdown, counts):
     """ArchiveCapture.failure_breakdown as stored, each entry with its side: ours unless Microsoft refused the read."""
     def sided(entry, unit, status=None):
@@ -617,7 +674,8 @@ def snapshot_issue_details(issue: Any, attachments_skipped: Any, provider_errors
     archiveGaps: ArchiveCapture.failure_breakdown as stored (already bounded: top paths per gap kind,
     10 folder groups). archiveProviderGaps: archive folders recorded as Microsoft's, any status.
     mailSourceExclusions: mailbox folders left out on purpose (Teams' copies of chats), same row form, any status.
-    archiveItemErrors, attachmentLinks, groupPostAttachments, noMailbox: rows of _noted, any status.
+    archiveItemErrors, attachmentLinks, groupPostAttachments, noMailbox: rows of _noted, any status. archiveItemErrors also
+    has what capture_gaps names, of any workload: the screen shows that field for any workload.
     chatGaps: exact counts, chat lists capped at ISSUE_LIST_CAP with names when the run recorded them; refused chats and
     chats of another organization on any status. chatSourceExclusions counts published metadata without file bytes
     (_excluded_files). attachmentsSkipped counts missing mail attachments by reason for any status;
@@ -678,7 +736,7 @@ def _issue_details(issue, attachments_skipped, counts):
         if isinstance(attachments_skipped, dict) else {}
     lost = issue.get("mail_folder_gaps")
     noted_rows = {shown: rows for shown, rows in (
-        ("archiveItemErrors", _archive_item_rows(issue.get("archive_items"), archive)),
+        ("archiveItemErrors", _archive_item_rows(issue.get("archive_items"), archive) + _part_rows(issue.get("capture_gaps"))),
         ("mailFolderGaps", [_noted(kind, g.get("reason"), g.get("count"), paths=g.get("paths") or (), **_provider_error(g))
                             for kind, g in lost.items() if isinstance(g, dict)] if isinstance(lost, dict) else []),
         ("attachmentsSkippedReasons", [_noted(why, reason_label(why), n, missing=n) for why, n in sorted(skipped.items())]),
@@ -832,6 +890,42 @@ _SLA_SKIPPED_COMMENT = """\
         -- with any workload flag off is covered."""
 
 
+_JOB_WINDOW_SQL = """(CAST(:tid AS UUID) IS NULL OR j.tenant_id = CAST(:tid AS UUID))
+          AND (CAST(:start_date AS TIMESTAMP) IS NULL OR j.created_at >= CAST(:start_date AS TIMESTAMP))
+          AND (CAST(:end_date   AS TIMESTAMP) IS NULL OR j.created_at <= CAST(:end_date AS TIMESTAMP))"""
+
+
+def build_batch_keys_query(*, tenant_id: Optional[str], start_date: Optional[str], end_date: Optional[str],
+                           limit: int) -> Any:
+    """The newest ``limit`` batches (batch_id, started_at) of build_batch_rollup_query without any of their
+    details: enough to count and order the feed, so that details are read for the shown page only."""
+    return text(f"""
+        SELECT COALESCE(j.spec->>'batch_id', j.id::text) AS batch_id, MIN(j.created_at) AS started_at
+          FROM jobs j
+         WHERE {_JOB_WINDOW_SQL} AND j.type = 'BACKUP'
+         GROUP BY 1, j.tenant_id
+         ORDER BY 2 DESC NULLS LAST
+         LIMIT :limit
+    """).bindparams(tid=tenant_id, start_date=start_date, end_date=end_date, limit=limit)
+
+
+def is_uuid(value: str) -> bool:
+    try:
+        UUID(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _batches_filter_sql(batch_ids) -> str:
+    """Only the jobs of ``batch_ids``, found through ix_jobs_spec_batch_id or, for a job that is its own batch, its id."""
+    if batch_ids is None:
+        return ""
+    return """AND (COALESCE(j.spec::jsonb->>'batch_id', '') = ANY(CAST(:batch_ids AS text[]))
+               OR j.id = ANY(CAST(:batch_uuids AS uuid[])))
+          AND COALESCE(j.spec->>'batch_id', j.id::text) = ANY(CAST(:batch_ids AS text[]))"""
+
+
 def build_batch_rollup_query(
     *,
     tenant_id: Optional[str],
@@ -840,8 +934,10 @@ def build_batch_rollup_query(
     operation: Optional[str],
     size: int,
     offset: int,
+    batch_ids: Optional[List[str]] = None,
 ) -> Any:
-    """Build the single CTE-driven query that returns one row per batch.
+    """Build the single CTE-driven query that returns one row per batch,
+    of all batches or of ``batch_ids`` only.
 
     Returns a SQLAlchemy ``text()`` clause with named bind params:
         :tid, :start_date, :end_date, :op, :size, :off
@@ -922,10 +1018,8 @@ def build_batch_rollup_query(
         -- and re-parsing the whole json spec each time (catalogue #20).
         SELECT j.*, COALESCE(j.spec->>'batch_id', j.id::text) AS batch_key
         FROM jobs j
-        WHERE (CAST(:tid AS UUID) IS NULL OR j.tenant_id = CAST(:tid AS UUID))
-          AND (CAST(:start_date AS TIMESTAMP) IS NULL OR j.created_at >= CAST(:start_date AS TIMESTAMP))
-          AND (CAST(:end_date   AS TIMESTAMP) IS NULL OR j.created_at <= CAST(:end_date AS TIMESTAMP))
-          {op_filter}
+        WHERE {_JOB_WINDOW_SQL}
+          {op_filter} {_batches_filter_sql(batch_ids)}
           AND j.type = 'BACKUP'
     ),
     batches_all AS (
@@ -935,7 +1029,9 @@ def build_batch_rollup_query(
             MIN(j.created_at)                                      AS started_at,
             MAX(j.completed_at)                                    AS jobs_max_completed_at,
             ARRAY_AGG(j.id ORDER BY j.created_at)                  AS job_ids,
-            BOOL_OR(j.status::text = 'CANCELLED')                  AS any_cancelled,
+            BOOL_OR(j.status::text = 'CANCELLED' AND NOT {_STARTED_AGAIN}) AS any_cancelled,
+            COUNT(*) FILTER (WHERE j.status::text = 'PARTIAL') AS partial_jobs,
+            COUNT(*) FILTER (WHERE j.status::text = 'FAILED') AS failed_jobs,
             BOOL_OR(j.status::text = 'FAILED')                     AS any_job_failed,
             BOOL_OR(j.status::text IN ('COMPLETED','PARTIAL'))     AS any_job_completed,
             BOOL_AND(j.status::text IN ('COMPLETED','PARTIAL','FAILED','CANCELLED'))
@@ -1040,7 +1136,7 @@ def build_batch_rollup_query(
         -- being inlined into every use), which pays for left_out_sql.
         SELECT
             b.batch_id,
-            COUNT(s.id)                                             AS snap_total,
+            COUNT(s.id) FILTER (WHERE NOT g.made_good)              AS snap_total,
             COUNT(*) FILTER (
                 WHERE s.status::text = 'COMPLETED'
                   AND {pending_copy_sql(snapshot_expr='s.id')}
@@ -1049,25 +1145,37 @@ def build_batch_rollup_query(
             COUNT(*) FILTER (
                 WHERE COALESCE(e.doc->>'skipped_concurrent', 'false') = 'true'
             )                                                       AS snap_skipped,
-            COUNT(*) FILTER (WHERE s.status::text = 'PARTIAL')      AS snap_partial,
-            COUNT(*) FILTER (WHERE s.status::text = 'FAILED')       AS snap_failed,
+            {PARTIAL_REASON_SQL.replace('s.extra_data', 'e.doc').replace('(WHERE ', '(WHERE NOT g.made_good AND ')},
+            COUNT(*) FILTER (WHERE s.status::text = 'PARTIAL' AND NOT g.made_good) AS snap_partial,
+            -- Stopped by a cancel is not failed; what it had stored is deleted.
+            COUNT(*) FILTER (WHERE s.status::text = 'FAILED' AND NOT g.made_good
+                               AND e.doc->>'cancelled_at' IS NULL)  AS snap_failed,
             COUNT(*) FILTER (WHERE s.status::text IN ('QUEUED','IN_PROGRESS')
                                   OR NOT ({pending_copy_sql(snapshot_expr='s.id')}))
                                                                     AS snap_pending,
             MAX(s.completed_at)                                     AS snaps_max_completed_at,
-            COALESCE(SUM(s.bytes_added), 0)                         AS bytes_added,
+            COALESCE(SUM(s.bytes_added)
+                FILTER (WHERE e.doc->>'cancelled_at' IS NULL), 0)   AS bytes_added,
             COALESCE(SUM(s.item_count), 0)                          AS items_added,
             COUNT(DISTINCT s.resource_id) FILTER (
-                WHERE s.status::text IN ('COMPLETED','PARTIAL','FAILED')
+                WHERE s.status::text IN ('COMPLETED','PARTIAL','FAILED') AND NOT g.made_good
                   AND {left_out_sql('e.doc')}
             )                                                       AS exclusion_count,
             ARRAY_AGG(e.doc->'exclusions') FILTER (
-                WHERE s.status::text IN ('COMPLETED','PARTIAL','FAILED')
+                WHERE s.status::text IN ('COMPLETED','PARTIAL','FAILED') AND NOT g.made_good
                   AND jsonb_typeof(e.doc->'exclusions') = 'object'
             )                                                       AS exclusion_notes
         FROM batches b
         LEFT JOIN snapshots s ON s.job_id = ANY(b.job_ids)
         LEFT JOIN LATERAL (SELECT s.extra_data::jsonb AS doc OFFSET 0) e ON TRUE
+        -- An incomplete attempt whose resource a later job or retry of this same run backed up completely is no
+        -- incomplete backup: the drilldown shows the later one. CASE: only incomplete rows pay for the lookup.
+        LEFT JOIN LATERAL (SELECT CASE WHEN s.status::text IN ('PARTIAL','FAILED') THEN EXISTS (
+            SELECT 1 FROM snapshots good
+             WHERE good.resource_id = s.resource_id AND good.created_at > s.created_at
+               AND good.job_id = ANY(b.job_ids) AND good.status::text = 'COMPLETED'
+               AND COALESCE(good.extra_data->>'skipped_concurrent', 'false') <> 'true'
+            ) ELSE false END AS made_good OFFSET 0) g ON TRUE
         GROUP BY 1
     ),
     parts_roll AS (
@@ -1421,6 +1529,7 @@ def build_batch_rollup_query(
     SELECT
         b.batch_id,
         b.tenant_id,
+        bb.actor_email,
         b.started_at,
         b.jobs_max_completed_at,
         sr.snaps_max_completed_at,
@@ -1434,6 +1543,7 @@ def build_batch_rollup_query(
         b.any_cancelled,
         b.any_job_failed,
         b.any_job_completed,
+        b.partial_jobs, b.failed_jobs,
         b.any_tier2_jobs,
         -- Freshness horizon for the missing_t2 gate (see
         -- derive_batch_status): expectations are computed against the
@@ -1447,6 +1557,7 @@ def build_batch_rollup_query(
         COALESCE(sr.snap_total, 0)          AS snap_total,
         COALESCE(sr.snap_done, 0)           AS snap_done,
         COALESCE(sr.snap_skipped, 0)        AS snap_skipped,
+        sr.partial_reason,
         COALESCE(sr.snap_partial, 0)        AS snap_partial,
         COALESCE(sr.snap_failed, 0)         AS snap_failed,
         COALESCE(sr.snap_pending, 0)        AS snap_pending,
@@ -1472,6 +1583,9 @@ def build_batch_rollup_query(
         eo.entra_user_name                  AS entra_user_name,
         COALESCE(b.any_preemptive, false)   AS any_preemptive
     FROM batches b
+    LEFT JOIN backup_batches bb ON bb.id = CASE
+        WHEN b.batch_id ~* '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$'
+        THEN cast(b.batch_id AS uuid) END AND bb.tenant_id = b.tenant_id
     LEFT JOIN snap_roll   sr ON sr.batch_id = b.batch_id
     LEFT JOIN parts_roll  pr ON pr.batch_id = b.batch_id
     LEFT JOIN fanout       f ON f.batch_id  = b.batch_id
@@ -1495,6 +1609,8 @@ def build_batch_rollup_query(
         off=offset,
         batch_cap=size + offset,
     )
+    if batch_ids is not None:
+        binds.update(batch_ids=list(batch_ids), batch_uuids=[b for b in batch_ids if is_uuid(b)])
     # No :op bind — the operation is allow-listed and inlined as an enum
     # literal above, so binding it here would raise ArgumentError on an
     # unused parameter.
@@ -1511,6 +1627,8 @@ def shape_batch_row(row: Any) -> Dict[str, Any]:
         all_jobs_terminal=bool(row.all_jobs_terminal),
         any_cancelled=bool(row.any_cancelled),
         any_job_failed=bool(row.any_job_failed),
+        partial_jobs=int(getattr(row, "partial_jobs", 0) or 0),
+        failed_jobs=int(getattr(row, "failed_jobs", 0) or 0),
         any_job_completed=bool(getattr(row, "any_job_completed", False)),
         snap_total=int(row.snap_total or 0),
         snap_done=int(row.snap_done or 0),
@@ -1529,6 +1647,7 @@ def shape_batch_row(row: Any) -> Dict[str, Any]:
         tier2_total=int(getattr(row, "tier2_total", 0) or 0),
         tier2_terminal=int(getattr(row, "tier2_terminal", 0) or 0),
         skipped_no_license=int(getattr(row, "skipped_no_license", 0) or 0),
+        planned=int(row.total_resource_count or 0) + int(row.missing_t2 or 0),
     )
     status, warnings = derive_batch_status(counts)
 
@@ -1618,7 +1737,9 @@ def shape_batch_row(row: Any) -> Dict[str, Any]:
     #       scale Tier-2 to 100 %.
     # Fall back to ``expected_total`` / ``snap_total`` only when both
     # tier counters are zero (legacy / edge-case batches).
-    if status in ("Done", "Failed", "Canceled"):
+    if status == "Canceled":
+        progress_pct = 100 * _kept(counts) // _planned(counts)
+    elif status in ("Done", "Failed"):
         progress_pct = 100
     elif counts.tier1_total > 0 and counts.tier2_total > 0:
         t1_frac = min(1.0, counts.tier1_terminal / counts.tier1_total)
@@ -1677,24 +1798,39 @@ def shape_batch_row(row: Any) -> Dict[str, Any]:
 
     job_ids = [str(j) for j in (row.job_ids or [])]
     left_out = int(getattr(row, "exclusion_count", 0) or 0)
+    details = _format_details(status, bytes_added, counts)
+    if status == "Failed":
+        from shared.job_outcome import failure_text
+        details = failure_text(getattr(row, "partial_reason", None))
+    elif isinstance(warnings, str):
+        details = warnings
+    elif status == "Done" and warnings and (warnings.get("partial") or warnings.get("failed")):
+        from shared.job_outcome import MISSING_BACKUP_REASON, shown_reason
+        reason = shown_reason(getattr(row, "partial_reason", None))
+        if counts.missing_t2 and not counts.any_tier2_jobs:
+            reason = " · ".join(filter(None, (reason, f"{counts.missing_t2} expected workloads never started")))
+        details = " · ".join(filter(None, (
+            "Partial", details if bytes_added else "", reason or MISSING_BACKUP_REASON,
+        )))
 
     return {
         "id":             row.batch_id,
         "batchId":        row.batch_id,
+        "actorEmail":     getattr(row, "actor_email", None),
         "jobIds":         job_ids,
         "start_time":     row.started_at.isoformat() if row.started_at else "",
         "operation":      "BACKUP",
         "object":         obj_label,
         "status":         status,
         "finish_time":    finish_iso,
-        "details":        _format_details(status, bytes_added, counts),
+        "details":        details,
         "data_backed_up": bytes_added,
         # Unknown totals remain zero; never manufacture a denominator from
         # bytes already captured. For shard captures this is the planned work.
         "total_data":     total_data,
         "phase":          phase,
         "counts": {
-            "total":       counts.snap_total,
+            "total":       _planned(counts) if status == "Canceled" else counts.snap_total,
             "done":        counts.snap_done,
             "partial":     counts.snap_partial,
             "failed":      counts.snap_failed,
@@ -1709,6 +1845,14 @@ def shape_batch_row(row: Any) -> Dict[str, Any]:
         "progress_pct": progress_pct,
         "cancellable":  cancellable,
     }
+
+
+def _kept(counts: RollupCounts) -> int:
+    return counts.snap_done + counts.snap_partial
+
+
+def _planned(counts: RollupCounts) -> int:
+    return max(counts.planned, counts.snap_total, 1)
 
 
 def _format_details(status: str, bytes_added: int, counts: RollupCounts) -> str:
@@ -1729,7 +1873,13 @@ def _format_details(status: str, bytes_added: int, counts: RollupCounts) -> str:
     if status == "Failed":
         return "Failed"
     if status == "Canceled":
-        return "Cancelled"
+        kept = _kept(counts)
+        if not kept:
+            return "Cancelled"
+        missed = _planned(counts) - kept
+        return (f"Cancelled: {kept} finished backup{'' if kept == 1 else 's'} kept"
+                + (f" ({_fmt_bytes(bytes_added)})" if bytes_added > 0 else "")
+                + (f", {missed} not backed up" if missed else ""))
     # In Progress — bytes-only progress hint, no percent.
     if bytes_added > 0:
         return f"{_fmt_bytes(bytes_added)} so far"
@@ -1851,7 +2001,7 @@ async def sweep_batch(session, batch_id, timeout_hours):
 async def _finalize_batch_if_complete(batch_id, session) -> Optional[str]:
     """Strict 4-condition completion gate for a backup_batches row.
 
-    Returns the new terminal status ('COMPLETED' / 'PARTIAL' / 'FAILED')
+    Returns the new terminal status ('COMPLETED' / 'PARTIAL' / 'CANCELLED')
     when the gate passed AND the row was actually flipped from
     IN_PROGRESS. Returns None when the gate did not pass OR another
     worker already flipped the row (idempotent via ``WHERE status =
@@ -2073,12 +2223,13 @@ async def _finalize_batch_if_complete(batch_id, session) -> Optional[str]:
            AND s.status::text IN ('PARTIAL','FAILED')
          LIMIT 1
     """), binds)).first()
-    failed_job = (await session.execute(text("""
-        SELECT 1 FROM jobs j WHERE j.spec::jsonb->>'batch_id' = :bid AND j.type::text = 'BACKUP'
-          AND j.status::text IN ('PARTIAL','FAILED','CANCELLED') LIMIT 1
-    """), {"bid": str(batch_id)})).first()
+    failed_job = (await session.execute(text(f"""
+        SELECT max(CASE j.status::text WHEN 'CANCELLED' THEN 2 ELSE 1 END) FROM jobs j
+         WHERE j.spec::jsonb->>'batch_id' = :bid AND j.type::text = 'BACKUP'
+           AND j.status::text IN ('PARTIAL','FAILED','CANCELLED') AND NOT {_STARTED_AGAIN}
+    """), {"bid": str(batch_id)})).scalar()
     incomplete = any_partial or never_snapshotted or failed_job or "DISCOVERY_FAILED" in pending_states
-    new_status = "PARTIAL" if incomplete else "COMPLETED"
+    new_status = "CANCELLED" if failed_job == 2 else "PARTIAL" if incomplete else "COMPLETED"
 
     await session.execute(text("""
         UPDATE backup_batches

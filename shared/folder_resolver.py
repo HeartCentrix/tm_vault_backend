@@ -59,6 +59,11 @@ def _escape_like(value: str) -> str:
     )
 
 
+def literal_contains_pattern(value: str) -> str:
+    """PostgreSQL LIKE/ILIKE substring pattern with literal search text."""
+    return f"%{_escape_like(value)}%"
+
+
 def _prefix_and_exact_for(folder_paths: Iterable[str]) -> Tuple[List[str], List[str]]:
     """Normalise folder paths into the two SQL forms the resolver needs:
 

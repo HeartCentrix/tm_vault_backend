@@ -205,3 +205,64 @@ def test_attachment_parent_survives_each_historical_row_format(field):
                           parent_external_id="m" if field == "column" else None,
                           extra_data={"parent_item_id": "m"} if field == "metadata" else {})
     assert mail_restore.MailRestoreEngine.build_plan([row]).attachments == {"m": [row]}
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_attachments_the_backup_never_had_are_said_but_no_failure_also_on_resume(sleeps, resumed):
+    from shared.restore_passes import bind_job, failed_items
+    bind_job("job", None)
+    graph = _Graph()
+    engine = mail_restore.MailRestoreEngine(
+        graph, SimpleNamespace(external_id="u", tenant_id="t"), mail_restore.MODE_SEPARATE)
+
+    async def folders(plan, buckets=None):
+        return {k: "folder" for k in plan.messages}
+
+    async def sieve(folders):
+        return {"folder": {RAW["internetMessageId"]: "created-before-restart"}} if resumed else {}
+
+    engine.ensure_folders, engine.build_sieve = folders, sieve
+    msg = SimpleNamespace(id="item", external_id="msg", item_type="EMAIL", folder_path="/Inbox",
+                          extra_data={"attachments_skipped": "mime_refused_403"}, tenant_id="t")
+    summary = await engine.run([msg])
+    assert graph.calls["create"] == int(not resumed)
+    assert summary["created"] == 1 and failed_items() == []
+    assert summary["failed"] == summary["partial"] == summary["attachments_failed"] == 0
+    assert summary["messages_with_skipped_attachments"] == 1
+    assert summary["items"][0]["reason"] == "attachments_skipped_at_backup"
+
+
+async def test_overwrite_records_skip_without_claiming_a_create(sleeps):
+    from unittest.mock import AsyncMock
+
+    graph = _Graph()
+    graph.patch_message_metadata = AsyncMock()
+    engine = mail_restore.MailRestoreEngine(
+        graph, SimpleNamespace(external_id="u", tenant_id="t"), mail_restore.MODE_OVERWRITE)
+    engine.ensure_folders = AsyncMock(return_value={("primary", "/Inbox"): "folder"})
+    engine.build_sieve = AsyncMock(return_value={"folder": {RAW["internetMessageId"]: "existing"}})
+    msg = SimpleNamespace(id="item", external_id="msg", item_type="EMAIL", folder_path="/Inbox",
+                          extra_data={"attachments_skipped": "source_gone_404"}, tenant_id="t")
+    result = await engine.run([msg])
+    assert result["created"] == graph.calls["create"] == 0
+    assert result["updated"] == result["messages_with_skipped_attachments"] == 1
+    assert result["failed"] == 0
+    graph.patch_message_metadata.assert_awaited_once()
+
+
+async def test_successful_child_supersedes_stale_skip_receipt(sleeps):
+    from unittest.mock import AsyncMock
+
+    engine = mail_restore.MailRestoreEngine(
+        _Graph(), SimpleNamespace(external_id="u", tenant_id="t"), mail_restore.MODE_SEPARATE)
+    engine.ensure_folders = AsyncMock(return_value={("primary", "/Inbox"): "folder"})
+    engine.build_sieve = AsyncMock(return_value={})
+    engine._replay_attachments = AsyncMock(return_value=0)
+    msg = SimpleNamespace(id="item", external_id="msg", item_type="EMAIL", folder_path="/Inbox",
+                          extra_data={"attachments_skipped": "source_gone_404"}, tenant_id="t")
+    child = SimpleNamespace(id="child", external_id="msg::file", item_type="EMAIL_ATTACHMENT",
+                            extra_data={}, parent_external_id="msg")
+    result = await engine.run([msg, child])
+    assert result["created"] == 1
+    assert result["failed"] == result["messages_with_skipped_attachments"] == 0
+    engine._replay_attachments.assert_awaited_once_with("new-id", [child])

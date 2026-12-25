@@ -47,3 +47,18 @@ def isolated_unit_graph_admission(request, monkeypatch):
 
     monkeypatch.setattr(limiter, "maybe_init_redis", local_only)
     monkeypatch.setattr(admission, "graph_rate_limiter", limiter)
+
+
+@pytest.fixture(scope="session")
+def recovery_contract():
+    """The browser runs this same fixture against its recovery client."""
+    import json
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent
+    contract = json.loads((root / "fixtures/recovery.contract.json").read_text())
+    frontend = Path(os.environ.get("TM_VAULT_FRONTEND_PATH", root.parent.parent / "tm_vault"))
+    peer = frontend / "src/services/recovery.contract.json"
+    if peer.is_file():
+        assert json.loads(peer.read_text()) == contract, "Recovery contract differs between checkouts"
+    return contract

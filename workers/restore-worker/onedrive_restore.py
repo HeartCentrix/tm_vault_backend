@@ -13,15 +13,19 @@ from __future__ import annotations
 
 import asyncio
 import enum
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from shared import provider_error
-from shared.azure_storage import azure_storage_manager
+from shared.azure_storage import azure_storage_manager, with_item_resource
 from shared.config import settings
+from shared.exclusion_side import MICROSOFT, exclusion_side
 from shared.graph_client import GraphClient
+from shared.drive_integrity import verified_drive_stream, verify_drive_bytes
 from shared.models import Resource, SnapshotItem
-from shared.restore_passes import ThrottlePasses, is_throttle_failure, item_done, item_failed, job_resumed
+from shared.restore_passes import (ThrottlePasses, is_throttle_failure, item_done, item_failed, item_noted, job_resumed,
+                                   retry_throttled)
 
 
 SMALL_FILE_MAX_BYTES = 4 * 1024 * 1024  # Graph simple-upload cap
@@ -41,6 +45,42 @@ class ItemOutcome:
     size_bytes: int = 0
     reason: Optional[str] = None
     provider_error: Optional[str] = None   # id of its shared/provider_error record
+
+
+def captured_times(metadata: Dict[str, Any]) -> Dict[str, str]:
+    """A backed-up file's own dates, whichever pass stored its row: OneDrive, a site's library, a list (SharePoint REST)."""
+    raw, structured, listed = (metadata.get(k) or {} for k in ("raw", "structured", "file"))
+    dates = raw.get("fileSystemInfo") or {}
+    times = {"createdDateTime": dates.get("createdDateTime") or structured.get("created_at") or listed.get("TimeCreated"),
+             "lastModifiedDateTime": (dates.get("lastModifiedDateTime") or structured.get("last_modified_at")
+                                      or listed.get("TimeLastModified"))}
+    return {field: at for field, at in times.items() if at}
+
+
+async def restore_file_times(graph, drive_id: Optional[str], file: Optional[Dict[str, Any]], metadata: Dict[str, Any]) -> Optional[str]:
+    """Microsoft stamps an uploaded file with today: put the original dates back on ``file``, unless it shows them.
+    Returns why they could not be set; the caller reports such a file, never counts it clean. A definite no of Microsoft
+    (a locked file, say) would come back every time: that one is a note of the job."""
+    want, have = captured_times(metadata), (file or {}).get("fileSystemInfo") or {}
+    if all(at[:19] == (have.get(field) or "")[:19] for field, at in want.items()):
+        return None
+    if not (drive_id and (file or {}).get("id")):
+        return "dates_not_restored: Microsoft did not say which file it created"
+    try:
+        from mail_restore import MailRestoreEngine
+        await MailRestoreEngine._throttled(lambda: graph.patch_drive_item_file_system_info(
+            drive_id=drive_id, drive_item_id=file["id"],
+            created_iso=want.get("createdDateTime"), modified_iso=want.get("lastModifiedDateTime")), resend_5xx=True)
+        return None
+    except Exception as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        print(f"[restore] original dates of a file not set: {type(exc).__name__}: {exc}", flush=True)
+        provider_error.note(exc, "restore_file_dates")
+        if exclusion_side("restore_item", status) == MICROSOFT:
+            item_noted("file(s) restored without their original dates, which Microsoft refuses to set",
+                       f"{file.get('name') or file['id']} (HTTP {status})")
+            return None
+        return f"dates_not_restored: {f'HTTP {status}' if status else type(exc).__name__}"
 
 
 class OneDriveRestoreEngine:
@@ -67,6 +107,7 @@ class OneDriveRestoreEngine:
         self.worker_id = worker_id
         self.is_cross_user = is_cross_user
         self._target_files: Dict[str, Any] = {}   # resumed job: folder path -> listing task
+        self._replaces: Dict[str, Any] = {}   # resumed job: path -> the one item that may be uploaded with "replace"
 
     # ---------- path derivation ----------
 
@@ -144,8 +185,17 @@ class OneDriveRestoreEngine:
 
     # ---------- single-file upload ----------
 
+    async def _source_shard(self, item: SnapshotItem):
+        """Resolve the capture location even after a backend switch."""
+        if getattr(item, "backend_id", None):
+            return azure_storage_manager.get_shard_for_item(await with_item_resource(item))
+        # Legacy rows predate per-item backend receipts.
+        return azure_storage_manager.get_shard_for_resource(
+            str(getattr(self.source, "id", "")), str(self.tenant_id),
+        )
+
     async def _read_blob_bytes(self, item: SnapshotItem) -> Optional[bytes]:
-        """Fetch captured bytes from Azure Blob. Returns None on missing
+        """Fetch bytes from the recorded backup location. Returns None on missing
         blob_path or any read error — callers treat that as 'skipped'.
 
         Uses ``AzureStorageShard.download_blob`` which returns bytes
@@ -157,9 +207,7 @@ class OneDriveRestoreEngine:
         if not blob_path:
             return None
         try:
-            shard = azure_storage_manager.get_shard_for_resource(
-                str(getattr(self.source, "id", "")), str(self.tenant_id),
-            )
+            shard = await self._source_shard(item)
             container = azure_storage_manager.get_container_name(
                 str(self.tenant_id), "files",
             )
@@ -172,7 +220,7 @@ class OneDriveRestoreEngine:
     async def _iter_blob_stream(
         self, item: SnapshotItem, chunk_size: int = 8 * 1024 * 1024,
     ):
-        """Async-iterate blob bytes from the active storage backend
+        """Async-iterate blob bytes from the recorded storage backend
         (SeaweedFS or Azure Blob via the facade) in bounded chunks.
         Used by the streaming large-file restore path so a 100 GB
         file never materialises in worker RAM.
@@ -180,9 +228,7 @@ class OneDriveRestoreEngine:
         blob_path = getattr(item, "blob_path", None)
         if not blob_path:
             return
-        shard = azure_storage_manager.get_shard_for_resource(
-            str(getattr(self.source, "id", "")), str(self.tenant_id),
-        )
+        shard = await self._source_shard(item)
         container = azure_storage_manager.get_container_name(
             str(self.tenant_id), "files",
         )
@@ -210,10 +256,19 @@ class OneDriveRestoreEngine:
             item, self.mode, self.separate_folder_root,
         )
 
-        if self.mode == Mode.SEPARATE_FOLDER and job_resumed() and await self._already_at(drive_path, item, size):
-            # Re-run after a worker restart: the first run put this file there ("rename" would add "name 1").
-            return ItemOutcome(item_id=str(getattr(item, "id", "")), external_id=getattr(item, "external_id", ""),
-                               name=name, outcome="created")
+        metadata = getattr(item, "extra_data", None) or {}
+        if self.mode == Mode.SEPARATE_FOLDER and job_resumed():
+            at = await self._listed_at(drive_path)
+            if at and self._is_copy_of(at, item, size):
+                # Re-run after a worker restart: the first run put this file there ("rename" would add "name 1"),
+                # but may have been killed before it set the dates.
+                return ItemOutcome(item_id=str(getattr(item, "id", "")), external_id=getattr(item, "external_id", ""),
+                                   name=name, outcome="created",
+                                   reason=await restore_file_times(self.graph, self.target_user_id, at, metadata))
+            if not at and size >= SMALL_FILE_MAX_BYTES and await self._nothing_at(drive_path, item):
+                # The first run may have been killed inside this upload. Microsoft keeps the name for the unfinished
+                # session without listing a file, and "rename" would make "name 1".
+                conflict = "replace"
 
         streaming_threshold = getattr(
             settings, "ONEDRIVE_RESTORE_STREAMING_THRESHOLD_BYTES",
@@ -232,17 +287,19 @@ class OneDriveRestoreEngine:
                 )
 
         try:
+            if body is not None:
+                verify_drive_bytes(item, body, getattr(item, "content_size", None))
             if streaming_eligible:
                 created = await self.graph.upload_large_file_stream_to_drive(
                     drive_id=self.target_user_id,
                     drive_path=drive_path,
-                    byte_iter=self._iter_blob_stream(
-                        item,
-                        chunk_size=settings.ONEDRIVE_RESTORE_CHUNK_BYTES,
-                    ),
+                    byte_iter=verified_drive_stream(item, self._iter_blob_stream(
+                        item, chunk_size=settings.ONEDRIVE_RESTORE_CHUNK_BYTES,
+                    ), size),
                     total_size=size,
                     chunk_size=settings.ONEDRIVE_RESTORE_CHUNK_BYTES,
                     conflict_behavior=conflict,
+                    file_system_info=captured_times(metadata),
                 )
             elif size < SMALL_FILE_MAX_BYTES:
                 created = await self.graph.upload_small_file_to_drive(
@@ -259,6 +316,7 @@ class OneDriveRestoreEngine:
                     total_size=len(body),
                     chunk_size=settings.ONEDRIVE_RESTORE_CHUNK_BYTES,
                     conflict_behavior=conflict,
+                    file_system_info=captured_times(metadata),
                 )
         except Exception as exc:
             if is_throttle_failure(exc):
@@ -271,48 +329,47 @@ class OneDriveRestoreEngine:
                 reason=f"{type(exc).__name__}: {exc}",
             )
 
-        # Restore captured creation / modification dates. Graph stamps
-        # server-now on upload; without this PATCH the file looks
-        # "modified today" in Explorer.
-        raw = (getattr(item, "extra_data", None) or {}).get("raw") or {}
-        fsi = raw.get("fileSystemInfo") or {}
-        new_item_id = (created or {}).get("id")
-        if new_item_id and (fsi.get("createdDateTime") or fsi.get("lastModifiedDateTime")):
-            try:
-                await self.graph.patch_drive_item_file_system_info(
-                    drive_id=self.target_user_id,
-                    drive_item_id=new_item_id,
-                    created_iso=fsi.get("createdDateTime"),
-                    modified_iso=fsi.get("lastModifiedDateTime"),
-                )
-            except Exception as exc:
-                print(f"[{self.worker_id}] [ONEDRIVE-RESTORE] fileSystemInfo "
-                      f"PATCH failed {name}: {type(exc).__name__}: {exc}", flush=True)
+        dates_lost = await restore_file_times(self.graph, self.target_user_id, created, metadata)
 
-        outcome_label = "overwritten" if conflict == "replace" else (
+        outcome_label = "overwritten" if self.mode == Mode.OVERWRITE else (
             "renamed" if (created or {}).get("name") != name else "created"
         )
         bytes_moved = len(body) if body is not None else size
         return ItemOutcome(
             item_id=str(getattr(item, "id", "")),
             external_id=getattr(item, "external_id", ""),
-            name=name, outcome=outcome_label, size_bytes=bytes_moved,
+            name=name, outcome=outcome_label, size_bytes=bytes_moved, reason=dates_lost,
         )
 
-    async def _already_at(self, drive_path: str, item: Any, size: int) -> bool:
-        """A file of this size (and quickXorHash, when both sides have one) is at ``drive_path``.
-        One listing per target folder, shared by the concurrent uploads into it."""
+    async def _listed_at(self, drive_path: str) -> Optional[Dict[str, Any]]:
+        """The file at ``drive_path``, None when the folder has none of that name. One listing per target folder, shared by
+        the concurrent uploads into it."""
         folder, _, leaf = drive_path.rpartition("/")
         if folder not in self._target_files:
-            self._target_files[folder] = asyncio.ensure_future(
-                self.graph.list_drive_folder_files(self.target_user_id, folder))
+            self._target_files[folder] = asyncio.create_task(retry_throttled(
+                lambda: self.graph.list_drive_folder_files(self.target_user_id, folder)))
         try:
-            at = (await self._target_files[folder]).get(leaf.lower())
+            return (await self._target_files[folder]).get(leaf.lower())
         except Exception as exc:
-            print(f"[{self.worker_id}] [ONEDRIVE-RESTORE] resumed job: listing {folder!r} failed "
-                  f"({type(exc).__name__}: {exc}); its files are uploaded again", flush=True)
+            # An unavailable listing is not evidence of absence. A new
+            # upload using conflictBehavior=rename could create duplicates.
+            raise RuntimeError("Could not verify previously restored files") from exc
+
+    async def _nothing_at(self, drive_path: str, item: Any) -> bool:
+        """No file is at ``drive_path`` this minute (the job's listing can be hours old, and a user saves there too), and no
+        other file of this run is on its way there: a file deleted and made again is two files of the backup with one path."""
+        if self._replaces.setdefault(drive_path.lower(), item.id) != item.id:
             return False
-        if not at or int(at.get("size") or 0) != size:
+        folder, _, leaf = drive_path.rpartition("/")
+        try:
+            return not await self.graph.list_drive_folder_files(self.target_user_id, folder, leaf)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_copy_of(at: Dict[str, Any], item: Any, size: int) -> bool:
+        """Same size, and same quickXorHash when both sides have one."""
+        if int(at.get("size") or 0) != size:
             return False
         want = (getattr(item, "extra_data", None) or {}).get("quickxor")
         got = ((at.get("file") or {}).get("hashes") or {}).get("quickXorHash")
@@ -332,8 +389,9 @@ class OneDriveRestoreEngine:
         per_user_sem = asyncio.Semaphore(settings.ONEDRIVE_RESTORE_PER_TARGET_USER_CAP)
         outcomes: List[ItemOutcome] = []
         passes = ThrottlePasses(items)
-        async for batch in passes.each_pass():
-            await self._run_pass(batch, per_user_sem, outcomes, passes)
+        async with aclosing(passes.each_pass()) as batches:
+            async for batch in batches:
+                await self._run_pass(batch, per_user_sem, outcomes, passes)
         outcomes += [self._failed_outcome(it, "job cancelled before its retry") for it in passes.left]
         return self._summarise(outcomes)
 
@@ -348,41 +406,38 @@ class OneDriveRestoreEngine:
         is parked for the next pass; on the last pass it is recorded failed."""
         queue: asyncio.Queue = asyncio.Queue(maxsize=2048)
 
+        num_consumers = max(1, min(settings.ONEDRIVE_RESTORE_CONCURRENCY, 64))
+
         async def producer():
             for it in items:
                 await queue.put(it)
+            for _ in range(num_consumers):
+                await queue.put(None)
 
         async def consumer():
-            while True:
+            while (it := await queue.get()) is not None:
                 try:
-                    it = await queue.get()
-                except Exception:
-                    return
-                try:
-                    if it is None:
-                        return
-                    try:
-                        async with per_user_sem:
-                            outcome = await self.upload_one(it)
-                    except Exception as exc:
-                        if passes.retry_later(it, exc):
-                            continue
-                        outcome = self._failed_outcome(it, f"{type(exc).__name__}: {exc}",
-                                                       provider_error.note(exc, "restore_file", item=getattr(it, "id", None)))
-                    outcomes.append(outcome)
-                    item_done()
-                finally:
-                    queue.task_done()
+                    async with per_user_sem:
+                        outcome = await self.upload_one(it)
+                except Exception as exc:
+                    if passes.retry_later(it, exc):
+                        continue
+                    outcome = self._failed_outcome(it, f"{type(exc).__name__}: {exc}",
+                                                   provider_error.note(exc, "restore_file", item=getattr(it, "id", None)))
+                outcomes.append(outcome)
+                item_done()
 
-        num_consumers = max(1, min(settings.ONEDRIVE_RESTORE_CONCURRENCY, 64))
-        prod = asyncio.create_task(producer())
-        cons = [asyncio.create_task(consumer()) for _ in range(num_consumers)]
-
-        await prod
-        await queue.join()
-        for _ in range(num_consumers):
-            await queue.put(None)
-        await asyncio.gather(*cons, return_exceptions=True)
+        # Redelivery may start immediately after cancellation. Do not leave
+        # producers or uploads running against the same destination.
+        tasks = [asyncio.create_task(producer())]
+        tasks.extend(asyncio.create_task(consumer()) for _ in range(num_consumers))
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def _summarise(self, outcomes: List[ItemOutcome]) -> Dict[str, Any]:
         summary: Dict[str, Any] = {
@@ -394,6 +449,9 @@ class OneDriveRestoreEngine:
             summary["bytes"] += int(o.size_bytes or 0)
             if o.outcome in ("failed", "skipped"):
                 item_failed(o.item_id, o.external_id, o.name, o.reason, error=o.provider_error)
+            elif o.reason:   # the file is there without its dates: restored AND failed, like a mail without its dates
+                summary["failed"] += 1
+                item_failed(o.item_id, o.external_id, o.name, o.reason)
         summary["items"] = [o.__dict__ for o in outcomes]
         print(
             f"[{self.worker_id}] [ONEDRIVE-RESTORE] summary: "

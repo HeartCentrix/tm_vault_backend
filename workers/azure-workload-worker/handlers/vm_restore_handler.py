@@ -80,6 +80,15 @@ class VmRestoreHandler:
             vm_config = await self._load_vm_config(tenant, snapshot)
             network_config = await self._load_network_config(tenant, snapshot)
 
+            interfaces = network_config.get("network_interfaces") or []
+            if not interfaces or sum(bool(n.get("primary")) for n in interfaces) > 1:
+                raise ValueError("Missing or ambiguous network interface configuration")
+            if not restore_params.get("target_subnet_id"):
+                for nic in interfaces:
+                    ips = nic.get("ip_configurations") or []
+                    if not ips or not ips[0].get("subnet_id"):
+                        raise ValueError("No subnet ID available for NIC creation")
+
             # Step 2: Create managed disks from backup VHD blobs
             disk_results = await self._create_disks_from_backup(
                 compute_client, target_rg, target_vm_name, vm_config, snapshot, tenant
@@ -97,6 +106,8 @@ class VmRestoreHandler:
                 disk_results, nic_results, restore_params
             )
 
+            if not vm_result.get("id"):
+                raise ValueError("VM creation returned no resource ID")
             self._log(f"VM restore completed: {target_vm_name} ({vm_result.get('id', 'unknown')})")
             return {
                 "success": True,
@@ -145,61 +156,10 @@ class VmRestoreHandler:
             # Load config to find disk info
             vm_config = await self._load_vm_config(tenant, snapshot)
 
-            # Find disk in backup
-            disk_blob = None
-            os_type = "Linux"
-            for d in vm_config.get("data_disks", []):
-                if d.get("name") == disk_name:
-                    disk_blob = d
-                    os_type = "Linux"
-                    break
-
-            if not disk_blob and vm_config.get("os_disk", {}).get("name") == disk_name:
-                disk_blob = vm_config["os_disk"]
-                os_type = vm_config["os_disk"].get("os_type", "Linux")
-
-            if not disk_blob:
-                raise ValueError(f"Disk {disk_name} not found in backup")
-
-            # Create managed disk from backup blob
-            container = azure_storage_manager.get_container_name(str(tenant.id), "azure-vm")
-            blob_path = f"{vm_config['vm_name']}/{snapshot.id.hex[:12]}/"
-
-            # Find the VHD blob
-            shard = azure_storage_manager.get_default_shard()
-            blob_client = shard.get_async_client()
-            container_client = blob_client.get_container_client(container)
-
-            # List blobs with prefix
-            async for blob in container_client.list_blobs(name_starts_with=blob_path):
-                if disk_name.lower().replace(" ", "-") in blob.name.lower():
-                    # Create disk from VHD
-                    disk_params = {
-                        "location": vm_config.get("location", "eastus"),
-                        "creation_data": {
-                            "create_option": DiskCreateOptionTypes.IMPORT,
-                            "source_uri": f"https://{shard.account_name}.blob.core.windows.net/{container}/{blob.name}",
-                        },
-                        "os_type": os_type,
-                        "disk_size_gb": disk_blob.get("disk_size_gb", 128),
-                    }
-
-                    poller = await compute_client.disks.begin_create_or_update(
-                        resource_group_name=target_rg,
-                        disk_name=target_disk_name,
-                        disk=disk_params,
-                    )
-                    result = await poller.result()
-
-                    self._log(f"Disk restored: {target_disk_name} ({result.id})")
-                    return {
-                        "success": True,
-                        "disk_id": result.id,
-                        "disk_name": target_disk_name,
-                        "resource_group": target_rg,
-                    }
-
-            raise ValueError(f"No VHD blob found for disk {disk_name}")
+            disk, = await self._disk_sources(tenant, snapshot, vm_config, disk_name)
+            restored = await self._import_disk(compute_client, target_rg, target_disk_name, vm_config, disk)
+            return {"success": True, "disk_id": restored["disk_id"],
+                    "disk_name": target_disk_name, "resource_group": target_rg}
 
         except Exception as e:
             self._log(f"Disk restore FAILED: {e}", "ERROR")
@@ -235,86 +195,73 @@ class VmRestoreHandler:
         content = await download.readall()
         return json.loads(content)
 
+    async def _disk_sources(self, tenant, snapshot, config, selected=None):
+        """Resolve every requested VHD before issuing any import."""
+        shard = azure_storage_manager.get_default_shard()
+        container = azure_storage_manager.get_container_name(str(tenant.id), "azure-vm")
+        client = shard.get_async_client().get_container_client(container)
+        vm = config["vm_name"]
+        prefix = (getattr(snapshot, "blob_path", None) or f"{vm}/{snapshot.id.hex[:12]}").rstrip("/") + "/"
+        # Backup uses a synthetic OS disk name even when ARM reports a different one.
+        source_vm = prefix.rstrip("/").split("/")[-2]
+        os_name = f"{source_vm}-os-disk"
+        disks = []
+        os_disk = config.get("os_disk") or {}
+        if selected is None or selected in (os_name, os_disk.get("name")):
+            if not os_disk:
+                raise ValueError("Missing OS disk configuration")
+            disks.append(("OS", os_disk, os_name))
+        luns = set()
+        for disk in config.get("data_disks", []):
+            lun = disk.get("lun")
+            name = disk.get("name") or f"{source_vm}-data-disk-{lun}"
+            if selected is not None and selected != name:
+                continue
+            if not isinstance(lun, int) or lun < 0 or lun in luns:
+                raise ValueError("Missing or duplicate data disk LUN")
+            luns.add(lun)
+            disks.append(("Data", disk, name))
+        if selected is not None and len(disks) != 1:
+            raise ValueError("Disk name is missing or ambiguous in the snapshot")
+
+        available = {b.name async for b in client.list_blobs(name_starts_with=prefix)
+                     if b.name.endswith(".vhd")}
+        sources = []
+        for kind, disk, name in disks:
+            blob = f"{prefix}{kind.lower()}-{name}.vhd"
+            if blob not in available:
+                raise ValueError(f"No VHD blob found for {kind} disk {name}")
+            uri = f"https://{shard.account_name}.blob.core.windows.net/{container}/{blob}"
+            sources.append((kind, disk, uri))
+        return sources
+
+    async def _import_disk(self, compute, group, name, config, source):
+        kind, disk, uri = source
+        params = {
+            "location": config.get("location", "eastus"),
+            "creation_data": {"create_option": DiskCreateOptionTypes.IMPORT, "source_uri": uri},
+        }
+        if disk.get("disk_size_gb"):
+            params["disk_size_gb"] = disk["disk_size_gb"]
+        if kind == "OS":
+            params["os_type"] = disk.get("os_type") or "Linux"
+        poller = await compute.disks.begin_create_or_update(
+            resource_group_name=group, disk_name=name, disk=params)
+        result = await poller.result()
+        if not result.id:
+            raise ValueError("Disk import returned no resource ID")
+        return {"type": kind, "disk_id": result.id, "disk_name": name, "lun": disk.get("lun")}
+
     async def _create_disks_from_backup(self, compute_client, target_rg: str,
                                          target_vm_name: str, vm_config: Dict,
                                          snapshot: Snapshot, tenant: Tenant) -> list:
-        """Create managed disks from backup VHD blobs."""
+        sources = await self._disk_sources(tenant, snapshot, vm_config)
         results = []
-        # Container must come from the real tenant — the backup handler
-        # never writes tenant_id into snapshot.extra_data, so deriving it
-        # from there built a container name for tenant "" and no VHD was
-        # ever found (every full VM restore died at disk creation).
-        container = azure_storage_manager.get_container_name(str(tenant.id), "azure-vm")
-        shard = azure_storage_manager.get_default_shard()
-
-        # OS disk
-        os_disk_config = vm_config.get("os_disk", {})
-        os_blob_prefix = f"{vm_config['vm_name']}/{snapshot.id.hex[:12]}/os-"
-
-        if os_disk_config.get("managed_disk_id"):
-            os_disk_name = f"{target_vm_name}-osdisk"
-
-            # Find OS VHD blob
-            async for blob in shard.get_async_client().get_container_client(container).list_blobs(name_starts_with=os_blob_prefix):
-                disk_params = {
-                    "location": vm_config.get("location", "eastus"),
-                    "creation_data": {
-                        "create_option": DiskCreateOptionTypes.IMPORT,
-                        "source_uri": f"https://{shard.account_name}.blob.core.windows.net/{container}/{blob.name}",
-                    },
-                    "os_type": os_disk_config.get("os_type", "Linux"),
-                    "disk_size_gb": os_disk_config.get("disk_size_gb", 128),
-                }
-
-                poller = await compute_client.disks.begin_create_or_update(
-                    resource_group_name=target_rg,
-                    disk_name=os_disk_name,
-                    disk=disk_params,
-                )
-                result = await poller.result()
-                results.append({"type": "OS", "disk_id": result.id, "disk_name": os_disk_name})
-                break
-
-        # Data disks
-        for dd in vm_config.get("data_disks", []):
-            # Prefix must byte-match what the backup wrote: vm_handler
-            # names the blob data-<disk name> with the disk's real name
-            # verbatim (case preserved, no munging). Lowercasing here
-            # silently skipped every mixed-case data disk.
-            dd_disk_name = dd.get("name") or f"{vm_config['vm_name']}-data-disk-{dd.get('lun', 0)}"
-            dd_blob_prefix = f"{vm_config['vm_name']}/{snapshot.id.hex[:12]}/data-{dd_disk_name}"
-
-            data_disk_name = f"{target_vm_name}-datadisk-{dd.get('lun', 0)}"
-            dd_found = False
-            async for blob in shard.get_async_client().get_container_client(container).list_blobs(name_starts_with=dd_blob_prefix):
-                disk_params = {
-                    "location": vm_config.get("location", "eastus"),
-                    "creation_data": {
-                        "create_option": DiskCreateOptionTypes.IMPORT,
-                        "source_uri": f"https://{shard.account_name}.blob.core.windows.net/{container}/{blob.name}",
-                    },
-                    "disk_size_gb": dd.get("disk_size_gb", 128),
-                }
-
-                poller = await compute_client.disks.begin_create_or_update(
-                    resource_group_name=target_rg,
-                    disk_name=data_disk_name,
-                    disk=disk_params,
-                )
-                result = await poller.result()
-                results.append({"type": "Data", "disk_id": result.id, "disk_name": data_disk_name, "lun": dd.get("lun", 0)})
-                dd_found = True
-                break
-
-            # A VM quietly restored without one of its data disks is
-            # silent data loss — fail the restore instead of attaching
-            # fewer disks than the backup captured.
-            if not dd_found:
-                raise ValueError(
-                    f"No VHD blob found for data disk {dd_disk_name} "
-                    f"(prefix={dd_blob_prefix})"
-                )
-
+        for source in sources:
+            kind, disk, _ = source
+            suffix = "osdisk" if kind == "OS" else f"datadisk-{disk['lun']}"
+            results.append(await self._import_disk(
+                compute_client, target_rg, f"{target_vm_name}-{suffix}", vm_config, source))
         return results
 
     async def _prepare_network_interfaces(self, network_client, compute_client,
@@ -355,7 +302,9 @@ class VmRestoreHandler:
                 network_interface=nic_params,
             )
             result = await poller.result()
-            results.append({"nic_id": result.id, "nic_name": nic_name, "primary": nic_info.get("primary", True)})
+            if not result.id:
+                raise ValueError("NIC creation returned no resource ID")
+            results.append({"nic_id": result.id, "nic_name": nic_name, "primary": bool(nic_info.get("primary"))})
 
         return results
 
@@ -386,7 +335,7 @@ class VmRestoreHandler:
             },
             "network_profile": {
                 "network_interfaces": [
-                    {"id": n["nic_id"], "primary": n.get("primary", False)}
+                    {"id": n["nic_id"], "primary": n is primary_nic}
                     for n in nic_results
                 ] if nic_results else [],
             },

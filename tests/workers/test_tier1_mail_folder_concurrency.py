@@ -70,12 +70,14 @@ def _walk(monkeypatch, n_folders, latency=0.02):
     monkeypatch.setattr(mtr, "record_folder_drained", recorded)
     monkeypatch.setattr(pr, "check_provider_turn", stop)
     monkeypatch.setattr(_bw, "async_session_factory", session_factory)
+    monkeypatch.setattr(_bw, "_stored_by_an_earlier_turn", lambda *a: asyncio.sleep(0, False))
     monkeypatch.setattr(_bw, "_raise_if_job_cancelled", lambda job_id: asyncio.sleep(0))
 
     worker = _bw.BackupWorker.__new__(_bw.BackupWorker)
     worker.worker_id = "t"
     worker.get_sla_policy = lambda resource, message: asyncio.sleep(0, None)
     worker._load_mail_folder_deltas = lambda rid: asyncio.sleep(0, {})
+    worker._give_back_cursors_of_failed_runs = lambda *a: asyncio.sleep(0)
     worker._persist_tier1_mail_items = lambda *a, **k: asyncio.sleep(0, (0, 0, set()))
     resource = SimpleNamespace(id=uuid.uuid4(), external_id="mbx", display_name="Shared")
     snapshot = SimpleNamespace(id=uuid.uuid4(), job_id=None)

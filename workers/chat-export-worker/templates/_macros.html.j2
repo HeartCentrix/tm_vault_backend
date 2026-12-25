@@ -18,8 +18,17 @@
 {%- endif -%}
 {% endmacro %}
 
+{% macro timestamp(m) -%}
+{% if m.created_at -%}
+<time class="chat-time" datetime="{{ m.created_at.isoformat() }}">{{ m.created_at.strftime('%b %d, %Y, %I:%M %p UTC').replace(', 0', ', ') }}</time>
+{%- else -%}
+<span class="chat-time">(no timestamp)</span>
+{%- endif %}
+{%- endmacro %}
+
 {% macro event_pill(m) -%}
 <div class="event-pill">
+{{ timestamp(m) }} &middot;&nbsp;
 {%- if m.event.kind == 'call_started' -%}
 📞 {{ m.event.initiator or 'Someone' }} started a call
 {%- elif m.event.kind == 'call_ended' -%}
@@ -57,11 +66,7 @@
     <div class="chat-bubble">
       <div class="chat-bubble-header">
         <span class="chat-sender">{{ m.sender_name }}</span>
-        {%- if m.created_at and m.created_at.year > 1 -%}
-        <span class="chat-time">{{ m.created_at.strftime('%b %-d, %Y, %-I:%M %p UTC') }}</span>
-        {%- else -%}
-        <span class="chat-time">(no timestamp)</span>
-        {%- endif -%}
+        {{ timestamp(m) }}
         {%- if m.is_reply -%}<span class="chat-reply-badge">Reply</span>{%- endif -%}
         {%- if m.last_edited_at -%}<span class="chat-edited">(edited)</span>{%- endif -%}
       </div>
@@ -76,15 +81,27 @@
       {%- if m.deleted_at -%}
       <div class="chat-deleted">This message was deleted</div>
       {%- else -%}
+      {% if m.subject %}<h2 class="chat-subject">{{ m.subject }}</h2>{% endif %}
       <div class="chat-body">{{ m.body_html | safe }}</div>
       {%- endif -%}
+      {%- for c in m.cards if not m.deleted_at -%}
+      <div class="chat-card">
+        <div class="chat-card-label">Card</div>
+        {%- for line in c.lines %}
+        <div class="chat-card-line">{{ line }}</div>
+        {%- endfor %}
+        {%- for l in c.links %}
+        <div class="chat-card-line">{% if l.label %}[{{ l.label }}]{% endif %}{% if l.url %} <a href="{{ l.url }}" rel="noopener noreferrer">{{ l.url }}</a>{% endif %}</div>
+        {%- endfor %}
+      </div>
+      {%- endfor -%}
       {%- if m.attachments -%}
       <div class="chat-attachments">
         {% for a in m.attachments -%}
-        <a class="chat-attachment-chip" href="{{ a.local_path }}">
+        <a class="chat-attachment-chip" href="{{ a.local_path | urlencode }}" download>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
           <span>{{ a.name or 'Attachment' }}</span>
-          {%- if a.size -%}<span class="size">· {{ fmt_bytes(a.size) }}</span>{%- endif -%}
+          {%- if a.size is not none -%}<span class="size">· {{ fmt_bytes(a.size) }}</span>{%- endif -%}
         </a>
         {%- if a.unavailable -%}
         <div class="chat-source-note">{{ a.unavailable }}</div>

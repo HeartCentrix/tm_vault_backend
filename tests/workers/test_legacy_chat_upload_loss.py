@@ -33,6 +33,9 @@ class _Session:
     async def merge(self, obj):
         return obj
 
+    async def scalar(self, *args):
+        return True         # the run is not cancelled: it may move its cursor
+
     async def commit(self):
         pass
 

@@ -39,9 +39,10 @@ from shared.chat_capture_graph import (
     StrictChatGraphSource,
     effective_capture_scope_hash, pinned_chat_source,
 )
-from shared.graph_file_reference import hash_readings
-from shared.chat_capture_storage import (backed_up_onedrive_version, link_onedrive_content, require_catalogue_write_encryption,
-    same_content_object, shared_content_descriptor, upload_capture_content, verify_catalogue_content)
+from shared.graph_file_reference import hash_readings, loop_app_target, loop_card_link
+from shared.chat_capture_storage import (ChatStorageCaptureError, backed_up_onedrive_version, content_lost, link_onedrive_content,
+    prove_content_lost, require_catalogue_write_encryption, restore_lost_content, same_content_object, shared_content_descriptor,
+    upload_capture_content, verify_catalogue_content)
 from shared.chat_content_stream import spool_chat_content
 from shared.db_retry import run_catalogue_transaction
 from shared.lease import run_bounded
@@ -86,6 +87,16 @@ def _file_exclusion(error, url=None):
     if evidence["reason"] in ("not_found", "not_listed"):
         evidence["link_readings"] = len(hash_readings(url))
     return evidence
+
+
+def _attachment_link(payload):
+    """Where Microsoft says the attachment's file is: its link, or the one inside a Loop card."""
+    return payload.get("contentUrl") or loop_card_link(payload)
+
+
+def _inline_card(payload):
+    """A card or pointer that is all there is. A Loop card stays a card, for builds that kept it alone too, but it has a file."""
+    return metadata_only_attachment(payload) and loop_card_link(payload) is None
 
 
 def _content_type_label(value):
@@ -529,7 +540,8 @@ async def _remove_staged_item(factory, keeper, scope, key):
 
 
 async def _retained(*, scope, keeper, factory, storage, item_type, graph_id, parent_id,
-                    payload, source, checksum=None, size=None, stage=False):
+                    payload, source, checksum=None, size=None, stage=False, lost=None):
+    """``lost``: takes the id of the object that held these bytes, when no other has them and it lost them."""
     key = qualified_chat_item_key(scope.chat_id, item_type, graph_id, parent_id)
     if checksum is None and not (source.get("source_etag") or source.get("source_ctag")):
         return None
@@ -552,7 +564,8 @@ async def _retained(*, scope, keeper, factory, storage, item_type, graph_id, par
                 ChatInventoryItem.version_id == ChatItemVersion.id,
                 or_(ChatInventory.id == keeper.lease.staged_inventory_id, complete_candidate, earlier_attempt)))
         query = select(ChatItemVersion).where(ChatItemVersion.tenant_id == scope.tenant_id,
-            ChatItemVersion.chat_id == scope.chat_id, ChatItemVersion.logical_key == key, retained_membership)
+            ChatItemVersion.chat_id == scope.chat_id, ChatItemVersion.logical_key == key, retained_membership,
+            ~content_lost(ChatItemVersion.object_id))
         for field, value in source.items():
             # A byte checksum can validate content despite a changed metadata tag.
             if checksum is not None and field in {"source_etag", "source_ctag"}:
@@ -568,8 +581,11 @@ async def _retained(*, scope, keeper, factory, storage, item_type, graph_id, par
             # These verified bytes may already be stored for another chat or message of this
             # tenant (one file shared in many chats): link that object, never a second copy.
             encrypted = await require_catalogue_write_encryption(session, storage.get_store_by_id(str(scope.backend_id)))
-            shared = await session.scalar(same_content_object(scope, checksum, size, encrypted=encrypted))
-            if shared is None:
+            shared, gone = (await session.execute(same_content_object(scope, checksum, size, encrypted=encrypted,
+                                                                      or_lost=True))).first() or (None, None)
+            if gone and lost is not None:
+                lost.append(shared.id)
+            if shared is None or gone:
                 return None
             content, old_payload = shared_content_descriptor(shared, source), {}
         else:
@@ -598,10 +614,14 @@ async def _retained(*, scope, keeper, factory, storage, item_type, graph_id, par
         return None
     try:
         await verify_catalogue_content(storage, item.content, factory)
-    except Exception:
+    except Exception as exc:
         if stage:
             await _remove_staged_item(factory, keeper, scope, key)
-        raise
+        if not isinstance(exc, ChatStorageCaptureError) or not await prove_content_lost(factory, storage, item.content.object_id):
+            raise
+        # The storage has lost these bytes: another stored copy, else (None) the file is fetched again.
+        return await _retained(scope=scope, keeper=keeper, factory=factory, storage=storage, item_type=item_type, graph_id=graph_id,
+            parent_id=parent_id, payload=payload, source=source, checksum=checksum, size=size, stage=stage, lost=lost)
     return item
 
 
@@ -645,6 +665,13 @@ def _settles_now(error, kind, child):
     """This answer alone is a verdict on the file. One that says to look elsewhere needs the link to go with it."""
     return _source_unavailable(error, kind, child["id"]) and not (
         isinstance(error, (GraphFileNotListed, GraphContentDenied)) and not source_reference_url(child))
+
+
+def _any_verdict(error, child):
+    """Whether Microsoft answered about this file at all: it is not there, or it is refused, whoever could change that."""
+    return _settles_now(error, "CHAT_ATTACHMENT", child) or isinstance(error, GraphSourceRefused) or (
+        not getattr(error, "retry_after", None)
+        and _definite_answer(error.status_code, getattr(error, "target_diagnostics", None), None) is not None)
 
 
 def _earlier_captures(scope):
@@ -713,19 +740,16 @@ async def _repeated_refusal(factory, scope, graph_id, parent_id, error):
     return evidence
 
 
-async def _kept_record(factory, scope, child, parent_id, error):
-    """The exclusion a file already has, or None: not recorded before, or the last backup has its bytes. Only the file
-    itself changes a record: whatever Microsoft says instead when it is asked again, about the link or the download, the
-    record stands and the file is no gap of this run. (A fault of ours, such as storage, is one: the next run asks again.)
-    Two notes on hash_link_debt, which asks outside the weekly check: a record a build up to 731bba0e wrote on the link
-    alone still takes Microsoft's verdict, and ``asked_again`` (the answer) ends its asking, for such a file and for one
-    that its reopened site refuses."""
+async def _last_record(factory, scope, child, parent_id, error):
+    """How the backups have this attachment, as a row (payload, content, object_id, lost): as this user's last capture has it,
+    else as the newest backup that does. None: not recorded before, or the error is no answer about a file."""
     if not isinstance(error, ChatGraphError) or getattr(error, "code", None) == EXTERNAL_LINK:
         return None
     graph_id = child["id"]
 
-    async def find(session):   # as this user's last capture has the file, else the newest backup that has it
-        fields = select(ChatItemVersion.payload, ChatItemVersion.object_id)
+    async def find(session):
+        fields = select(ChatItemVersion.payload, ChatItemVersion.content, ChatItemVersion.object_id,
+                        content_lost(ChatItemVersion.object_id).label("lost"))
         last = select(ChatCaptureAttempt.staged_inventory_id).where(*_earlier_captures(scope)).order_by(
             ChatCaptureAttempt.created_at.desc()).limit(1).scalar_subquery()
         return (await session.execute(fields.join(ChatInventoryItem, ChatInventoryItem.version_id == ChatItemVersion.id).where(
@@ -737,17 +761,61 @@ async def _kept_record(factory, scope, child, parent_id, error):
             ChatItemVersion.item_type == "CHAT_ATTACHMENT", func.md5(ChatItemVersion.graph_id) == hashlib.md5(graph_id.encode()).hexdigest(),
             ChatItemVersion.graph_id == graph_id, ChatItemVersion.parent_graph_id == parent_id).group_by(ChatItemVersion.id)
             .order_by(func.greatest(ChatItemVersion.created_at, func.max(SnapshotChatInventory.finished_at)).desc()).limit(1))).first()
-    row = await run_catalogue_transaction(factory, find)
-    if row is None or row.object_id is not None or (row.payload or {}).get(SOURCE_UNAVAILABLE_FIELD) is not True:
+    return await run_catalogue_transaction(factory, find)
+
+
+async def _stored_copy(row, child, parent_id, error, *, scope, keeper, factory, storage):
+    """(the file as it is stored, or None: Microsoft's refusal is the record; the row that then still counts). It is kept when
+    the refusal takes nothing from it: a Loop container is open to some apps of the pool and closed to others, so it refused
+    the app this run asks as and said nothing about the file. Bytes proven lost are looked for once more before the file is
+    given up."""
+    if row is None or row.object_id is None or not (
+            _any_verdict(error, child) if row.lost else isinstance(error, GraphSourceRefused) and error.reason == "loop_component"):
+        return None, row
+    if row.lost and await prove_content_lost(factory, storage, row.object_id):
+        return None, row
+    payload = {**child, **{field: row.payload[field] for field in ("captured_content_type", "captured_name") if field in row.payload}}
+    if not row.lost:   # kept and named: whether the file changed since is unknown while the container refuses us
+        payload[SOURCE_EXCLUSION_FIELD] = {"reason": "loop_kept", "http_status": error.status_code, "code": _identifier(error.code)}
+    source = {field: row.content.get(field) for field in ("source_drive_id", "source_item_id", "source_etag", "source_ctag")}
+    kept = await _retained(scope=scope, keeper=keeper, factory=factory, storage=storage, item_type="CHAT_ATTACHMENT",
+                           graph_id=child["id"], parent_id=parent_id, payload=payload, source=source)
+    logger.info("chat_stored_copy_kept chat=%s status=%s kept=%s", scope.chat_id, error.status_code, kept is not None)
+    return kept, None   # not kept: stored for another reader of the chat only, and nothing is lost
+
+
+async def _kept_record(row, child, error):
+    """The exclusion a file already has, or None: not recorded before, or the last backup has its bytes. Only the file
+    itself changes a record: whatever Microsoft says instead when it is asked again, about the link or the download, the
+    record stands and the file is no gap of this run. (A fault of ours, such as storage, is one: the next run asks again.)
+    Two notes on hash_link_debt, which asks outside the weekly check: a record a build up to 731bba0e wrote on the link
+    alone still takes Microsoft's verdict, and ``asked_again`` (the answer) ends its asking, for such a file and for one
+    that its reopened site refuses."""
+    link = _attachment_link(child)
+    if row is not None and row.lost and _any_verdict(error, child):
+        # Stored once, gone from the backup storage, and Microsoft hands out no file for it. From now on it is asked for as
+        # every recorded file (its message edited, the weekly check, a full backup), and on every run if its site is closed.
+        return {**_file_exclusion(error, link), "reason": "stored_copy_lost"}
+    if row is None or row.object_id is not None or (
+            (row.payload or {}).get(SOURCE_UNAVAILABLE_FIELD) is not True and loop_card_link(child) is None):
         return None
     record = dict(row.payload.get(SOURCE_EXCLUSION_FIELD) or {})
     link_only = record.get("reason", "not_found") in ("not_found", "not_listed") and not record.keys() & {"link_readings", "asked_again"}
+    # A Loop file an older build never asked for: Microsoft's first verdict is its record. Until there is one the chat stays
+    # as complete as that build left it, and the note says so.
+    never_asked = record.get("reason") in (None, "external_reference", "loop_unanswered") and bool(
+        loop_card_link(child) or loop_app_target(link))
     settles, refused = _settles_now(error, "CHAT_ATTACHMENT", child), isinstance(error, GraphSourceRefused)
     if settles or refused:
-        verdict = _file_exclusion(error, child.get("contentUrl"))
-        if link_only or verdict == record:
+        verdict = _file_exclusion(error, link)
+        # A refusal nobody could explain, and now its cause: with the closed container in it every run asks (closed_sites_answering).
+        explained = record.get("reason") == "repeated_refusal" and verdict["reason"] == "loop_component"
+        if link_only or explained or never_asked or verdict == record:
             return None if settles else verdict   # None: recorded as on a first backup
     details, code = getattr(error, "target_diagnostics", None) or {}, _identifier(getattr(error, "code", None))
+    if never_asked:
+        status = next((value for value in (error.status_code, details.get("lookup_status")) if type(value) is int), None)
+        return {"reason": "loop_unanswered", "http_status": status, "code": code}
     # These answers to a link come after its site was asked, and answered (_recover_share).
     reopened = "site" in record and not refused and "asked_again" not in record and error.status_code in (None, 400, 403, 404)
     if (link_only or reopened) and not getattr(error, "retry_after", None) and _definite_answer(error.status_code, details, code):
@@ -760,8 +828,9 @@ async def _kept_record(factory, scope, child, parent_id, error):
 async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id, payload):
     """Resolve the current reference first. A rejected or stale link can still have
     a verified drive/item ID for this exact tenant, chat, message and attachment."""
+    link = _attachment_link(payload)
     try:
-        return await source_client.resolve_file(payload.get("contentUrl"))
+        return await source_client.resolve_file(link)
     except ChatGraphError as exc:
         code = getattr(exc, "code", None)
         can_lookup = (isinstance(exc, ChatFileLookupIncomplete) or code == UNTRUSTED_TARGET
@@ -774,7 +843,7 @@ async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id
             # Not a type test: an incremental reads the feed's messages through a wrapper (_FeedMessages), and a type
             # test sent every new file of a changed chat past this lookup, its 404 recorded as "not found".
             if hasattr(source_client, "recover_first_share"):
-                return await source_client.recover_first_share(payload.get("contentUrl"), graph_id, exc)
+                return await source_client.recover_first_share(link, graph_id, exc)
             raise
         drive_id, item_id, etag = known
         try:
@@ -783,7 +852,7 @@ async def _resolve_attachment(factory, scope, source_client, graph_id, parent_id
             except ChatGraphError as gone:
                 if gone.status_code != 404 or getattr(gone, "retry_after", None):
                     raise
-                return await source_client.find_stored_file(payload.get("contentUrl"), drive_id, etag, gone)
+                return await source_client.find_stored_file(link, drive_id, etag, gone)
         except ChatGraphError as failure:
             raise failure.after_alternate(exc) from None
 
@@ -794,6 +863,11 @@ async def _binary(*, scope, keeper, factory, storage, source_client, item_type,
     file = item_type == "CHAT_ATTACHMENT"
     raw = await _resolve_attachment(factory, scope, source_client, graph_id, parent_id, payload) if file else None
     payload = dict(payload)
+    if file and metadata_only_attachment(payload) and not str(raw.get("name")).lower().endswith((".loop", ".fluid")):
+        # The address in a card is whatever its sender wrote. Microsoft names another file: nothing a Loop card shows.
+        error = ChatGraphError("a Loop card names another file")
+        error.code = EXTERNAL_LINK
+        raise error
     if file and isinstance(raw.get("file"), dict) and isinstance(raw["file"].get("mimeType"), str):
         payload["captured_content_type"] = raw["file"]["mimeType"]
     if file and isinstance(raw.get("name"), str) and raw["name"] != payload.get("name"):
@@ -870,10 +944,11 @@ async def _binary_capture(*, scope, keeper, factory, storage, source_client, ite
         return report(retained)
 
     async def reused(spooled):
-        """These bytes already stored (retained, or a OneDrive file linked), staged; else None."""
+        """These bytes already stored (retained, put back where they were lost, or a OneDrive file linked), staged; else None."""
+        lost = []
         retained = await _retained(scope=scope, keeper=keeper, factory=factory, storage=storage,
             item_type=item_type, graph_id=graph_id, parent_id=parent_id, payload=payload,
-            source=source, checksum=spooled.sha256, size=spooled.size, stage=stage and not defer)
+            source=source, checksum=spooled.sha256, size=spooled.size, stage=stage and not defer, lost=lost)
         mark("retained_checksum")
         if retained is not None:
             if defer:
@@ -881,9 +956,14 @@ async def _binary_capture(*, scope, keeper, factory, storage, source_client, ite
             return report(retained)
         if not stage:
             return None
-        # Bytes already stored as a OneDrive file of this tenant are linked, not copied.
-        content = await link_onedrive_content(scope=scope, lease=keeper.lease,
-            spooled=spooled, storage=storage, session_factory=factory, **source)
+        if lost and not hasattr(spooled, "path"):
+            return None   # known from the OneDrive backup alone: downloaded, to be put back
+        content = await restore_lost_content(object_id=lost[0], scope=scope, lease=keeper.lease, spooled=spooled, storage=storage,
+                                             session_factory=factory, **source) if lost else None
+        if content is None:
+            # Bytes already stored as a OneDrive file of this tenant are linked, not copied.
+            content = await link_onedrive_content(scope=scope, lease=keeper.lease,
+                spooled=spooled, storage=storage, session_factory=factory, **source)
         mark("onedrive_link")
         if content is None:
             return None
@@ -1061,7 +1141,7 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
             stats.unresolved += 1
             shape(child, "locked")
             return
-        with chat_trace.reference(scope.snapshot_id, scope.chat_id, identifier, child["id"], child.get("contentUrl")) as trace:
+        with chat_trace.reference(scope.snapshot_id, scope.chat_id, identifier, child["id"], _attachment_link(child)) as trace:
             try:
                 captured = await _binary(scope=scope, keeper=keeper, factory=factory, storage=storage,
                     source_client=source, item_type=kind, graph_id=child["id"], parent_id=identifier,
@@ -1074,10 +1154,24 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
             except _STOPS_CAPTURE:
                 raise
             except Exception as exc:
-                repeated = None
+                repeated = captured = None
                 if kind == "CHAT_ATTACHMENT":
+                    row = await _last_record(factory, scope, child, identifier, exc)
+                    try:
+                        captured, row = await _stored_copy(row, child, identifier, exc, scope=scope, keeper=keeper, factory=factory, storage=storage)
+                    except _STOPS_CAPTURE:
+                        raise
+                    except Exception as unknown:   # the storage did not say: this file stays open
+                        exc, row = unknown, None
+                    if captured is not None:
+                        if ledger.record(observation, captured):
+                            stats.verified_binary += 1
+                            if observation == 0:
+                                pending.append(captured)
+                        shape(child, "captured")
+                        return
                     if observation == 0:   # pass 2 asks for no file pass 1 recorded: pass 1 has the bytes of any other, or left it open
-                        repeated = await _kept_record(factory, scope, child, identifier, exc)
+                        repeated = await _kept_record(row, child, exc)
                     if repeated is None and not _settles_now(exc, kind, child):
                         repeated = await _repeated_refusal(factory, scope, child["id"], identifier, exc)
                 settled = ledger.record_binary_failure(observation, kind, child, identifier, exc, stats, pending, repeated)
@@ -1222,7 +1316,8 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
                         for child in values:
                             required = kind == "CHAT_HOSTED_CONTENT" or not metadata_only_attachment(child)
                             manifest.append({"item_type": kind, "graph_id": child["id"], "requires_content": required})
-                            ledger.expect(observation, kind, child["id"], identifier, required=required)
+                            # A Loop card's file counts for the bytes, never in the manifest: older rows have the card alone.
+                            ledger.expect(observation, kind, child["id"], identifier, required=required or not _inline_card(child))
                     parent["chat_catalogue_expected_children"] = {"complete": hosted_complete and valid, "items": manifest}
                     parent_item = CapturedChatItem("TEAMS_CHAT_MESSAGE", identifier, None, parent, None, from_source=True)
                     if ledger.record(observation, parent_item) and observation == 0:
@@ -1246,7 +1341,7 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
                     for child in values:
                         if kind == "CHAT_HOSTED_CONTENT" and observation == 0 and gone is None:
                             gone = await _known_unavailable(factory, scope)
-                        if kind == "CHAT_ATTACHMENT" and metadata_only_attachment(child):
+                        if kind == "CHAT_ATTACHMENT" and _inline_card(child):
                             if observation == 0:
                                 ledger.shape(child, "inline")
                             captured = CapturedChatItem(kind, child["id"], identifier, child, None, from_source=True)
@@ -1342,6 +1437,8 @@ async def _rebuild_first_pass(factory, ledger, inventory_id):
             if item.item_type in catalogue._MESSAGE_TYPES:
                 for entry in (item.payload.get("chat_catalogue_expected_children") or {}).get("items") or ():
                     ledger.expect(0, entry["item_type"], entry["graph_id"], item.graph_id, required=entry["requires_content"])
+            elif item.content is not None:
+                ledger.expect(0, item.item_type, item.graph_id, item.parent_graph_id, required=True)
             elif item.payload.get(SOURCE_UNAVAILABLE_FIELD) is True:
                 unavailable.append((item.item_type, item.graph_id, item.parent_graph_id,
                                     item.payload.get(SOURCE_EXCLUSION_FIELD)))
@@ -1659,9 +1756,10 @@ class AskAgain(NamedTuple):
     """The files recorded without bytes that this run asks for again."""
     links: bool = True   # recorded missing on their link alone by a build up to 731bba0e
     sites: tuple = ()    # recorded with a closed site (GraphSourceRefused.site) that answers again
+    lost: bool = False   # stored, and their bytes proven lost since (chat_capture_storage.lost_content_known)
 
     def __bool__(self):
-        return bool(self.links or self.sites)
+        return bool(self.links or self.sites or self.lost)
 
 
 _HASH_LINK_DEBT = f"""
@@ -1682,18 +1780,29 @@ _HASH_LINK_DEBT = f"""
             AND v.payload -> '{SOURCE_EXCLUSION_FIELD}' ->> 'link_readings' IS NULL)"""
 
 
+# From the few lost objects through the primary and object-id indexes: nothing grows with the chats or their history.
+_LOST_DEBT = """
+    SELECT DISTINCT v.chat_id, v.parent_graph_id
+      FROM chat_catalogue_pins p JOIN chat_item_versions v ON v.object_id = p.object_id
+      JOIN chat_inventories ci ON ci.id IN ({inventories}) AND ci.tenant_id = v.tenant_id AND ci.chat_id = v.chat_id
+      JOIN chat_inventory_items ii ON ii.inventory_id = ci.id AND ii.logical_key = v.logical_key AND ii.version_id = v.id
+     WHERE p.owner_kind = 'lost'"""
+
+
 async def hash_link_debt(session_factory, again, *, inventory_id=None, snapshot_id=None) -> dict:
     """{chat id: message ids} of files a build up to 731bba0e recorded missing on their link alone (cut at a raw "#",
     or never looked for by the file's own id), in one inventory or in every chat of a backup. Asked for again once:
     the new record has the bytes or link_readings. One index range per chat that has any file without bytes, and
     only until a run begun by this build completes (chat_hash_links). ``again``: also the files of closed sites that
-    answer again (AskAgain.sites), whenever one does."""
+    answer again (AskAgain.sites), whenever one does, and those whose stored bytes are lost (AskAgain.lost)."""
     chosen = ":id" if inventory_id else "SELECT inventory_id FROM snapshot_chat_inventories WHERE snapshot_id = :id"
     debt = {}
 
     async def find(session):
-        return (await session.execute(text(_HASH_LINK_DEBT.format(inventories=chosen)), {
-            "id": inventory_id or snapshot_id, "links": again.links, "sites": list(again.sites)})).all()
+        known = {"id": inventory_id or snapshot_id}
+        owed = (await session.execute(text(_HASH_LINK_DEBT.format(inventories=chosen)), {
+            **known, "links": again.links, "sites": list(again.sites)})).all() if again.links or again.sites else []
+        return owed + ((await session.execute(text(_LOST_DEBT.format(inventories=chosen)), known)).all() if again.lost else [])
     for chat_id, message_id in await run_catalogue_transaction(session_factory, find):
         debt.setdefault(chat_id, set()).add(message_id)
     return debt
@@ -1701,7 +1810,8 @@ async def hash_link_debt(session_factory, again, *, inventory_id=None, snapshot_
 
 async def closed_sites_answering(session_factory, source, prior_snapshot_id, run_key, tenant_id) -> tuple:
     """The sites the prior backup recorded files as closed with (source_exclusion_totals) that Microsoft serves again:
-    unlocked, reactivated, access granted, or gone. One request per site and run, shared by every user's backup."""
+    unlocked, reactivated, access granted, or gone. One request per site, app and run, shared by the backups of every user read
+    as that app: an administrator opens a Loop container for one app, not for the pool."""
     from shared.models import Snapshot
     async with session_factory() as session:
         extra = (await session.get(Snapshot, prior_snapshot_id)).extra_data or {}
@@ -1709,7 +1819,7 @@ async def closed_sites_answering(session_factory, source, prior_snapshot_id, run
     sites = sorted({entry["site"] for entry in totals if entry.get("site")})
     if not sites:
         return ()
-    answers = await _shared_latest_changes(run_key, tenant_id, sites, source.site_opened)
+    answers = await _shared_latest_changes(f"{run_key}|{getattr(source, '_initial_app', '')}", tenant_id, sites, source.site_opened)
     return tuple(site for site in sites if answers[site])
 
 
@@ -2633,7 +2743,7 @@ async def _refetch_changed_files(*, scope, keeper, factory, storage, source, led
     those files again instead of the whole chat (Railway 2026-11-05: one .xlsx edit re-read a
     3,955-message chat, 12.5 min). True only when every re-fetch matches what pass 2 saw."""
     changed = ledger.changed_files()
-    if not changed or any(metadata_only_attachment(payload) for _, _, _, payload, _ in changed):
+    if not changed or any(_inline_card(payload) for _, _, _, payload, _ in changed):
         return False
     try:
         for key, graph_id, parent_id, payload, seen in changed:

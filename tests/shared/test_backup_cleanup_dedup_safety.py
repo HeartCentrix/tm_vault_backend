@@ -312,27 +312,28 @@ def test_unreferenced_blobs_of_cancelled_snapshot_are_still_deleted():
 
     assert sorted(w.shard.deleted) == sorted([own_path, ca_path, legacy_path])
     assert stats["blobs_deleted"] == 3
-    # 2 commits, not 1: the chat_url_cache pointer clear MUST be durable
-    # before its blob is deleted (see invalidate_chat_url_cache_paths), so
-    # each batch with deletable paths commits, then the final row-delete /
-    # status-flip commits.
-    assert w.db.commits == 2
+    # 3 commits: the cursors of the deleted run are given back first, the
+    # chat_url_cache pointer clear MUST be durable before its blob is deleted
+    # (see invalidate_chat_url_cache_paths), so each batch with deletable
+    # paths commits, then the final row-delete / status-flip commits.
+    assert w.db.commits == 3
 
 
-def test_two_cancelled_snapshots_sharing_a_blob_still_reclaim_it():
-    """Both referencing snapshots are inside the cleanup set, so the
-    blob is genuinely unreferenced afterwards — delete it once."""
+@pytest.mark.parametrize("second", [SnapshotStatus.IN_PROGRESS, SnapshotStatus.COMPLETED])
+def test_two_snapshots_of_a_cancelled_job_sharing_a_blob_reclaim_it_unless_one_had_finished(second):
+    """Both still running: the blob is genuinely unreferenced afterwards. A
+    finished one is a kept backup, and so are its blobs."""
     w = _World()
     second_id = uuid.uuid4()
     w.snapshots.append({"id": second_id, "job_id": w.cancelled_job_id,
-                        "status": SnapshotStatus.COMPLETED})
+                        "status": second})
     shared_path = w.path_for(w.new_snapshot_id)
     w.items.append(_item(w.new_snapshot_id, shared_path))
     w.items.append(_item(second_id, shared_path))
 
     w.run_cleanup()
 
-    assert w.shard.deleted.count(shared_path) >= 1
+    assert (shared_path in w.shard.deleted) == (second == SnapshotStatus.IN_PROGRESS)
 
 
 def test_no_snapshots_for_job_is_a_noop():

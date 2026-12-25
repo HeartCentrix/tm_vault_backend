@@ -105,6 +105,75 @@ def require_attachment_list(message, attachments, error_type):
         raise error_type("mail attachment list omitted a known attachment")
 
 
+async def mail_is_gone(client, user_id, message_id):
+    """Microsoft no longer has the message: deleted, or moved (a new id), since its folder was read."""
+    return await _message_now(client, user_id, message_id) is None
+
+
+def message_not_found(exc):
+    """Microsoft's answer for one message. A mailbox that is away (being moved, no licence) answers 404 to everything."""
+    try:
+        return exc.response.status_code in (404, 410) and exc.response.json()["error"]["code"] == "ErrorItemNotFound"
+    except Exception:
+        return False
+
+
+async def _message_now(client, user_id, message_id):
+    try:
+        return await client._get(f"{client.GRAPH_URL}/users/{user_id}/messages/{message_id}",
+                                 params={"$select": "id,changeKey", **attachment_id_expansion()})
+    except Exception as exc:
+        if message_not_found(exc):
+            return None
+        raise
+
+
+def _version(message):
+    """Changes with every change of the message. A listing that did not ask for changeKey still has it as its etag."""
+    return message.get("changeKey") or (message.get("@odata.etag") or "").removeprefix('W/').strip('"')
+
+
+async def confirm_attachment_list(client, user_id, message, error_type):
+    """A list lacked an attachment the message had when its folder was read. Ask once more for the list, then for the
+    message itself. Returns the list and why it is right after all: None (it was short that once), "message_deleted",
+    or "attachment_removed" (the message has changed since, and has exactly what the list says). The next backup's
+    folder read brings the change. Anything else is a wrong answer and raises ``error_type``."""
+    attachments = await client.list_message_attachments(user_id, message["id"])
+    if matches_expanded_attachments(message, attachments):
+        return attachments, None
+    now = await _message_now(client, user_id, message["id"])
+    if now is None and attachments == []:
+        return [], "message_deleted"
+    has = now.get("attachments") if isinstance(now, dict) else None
+    if (isinstance(has, list) and isinstance(attachments, list) and not now.get("attachments@odata.nextLink")
+            and sorted(str(a.get("id")) for a in has) == sorted(str(a.get("id")) for a in attachments)
+            and _version(message) and _version(now) not in ("", _version(message))):
+        return attachments, "attachment_removed"
+    require_attachment_list(message, attachments, error_type)
+
+
+def attachments_skipped_at_backup(item) -> bool:
+    """A skip receipt identifies an affected message, not a known file count. cid_not_in_mime is none: the mail names a
+    picture that is not in it in Microsoft either, so no restore point has it."""
+    metadata = getattr(item, "extra_data", None)
+    return isinstance(metadata, dict) and (metadata.get("attachments_skipped") or "cid_not_in_mime") != "cid_not_in_mime"
+
+
+def export_mail_key(item, parent_id=None):
+    """Join a message and its children within one mailbox and workload.
+
+    Standalone writers without resource metadata receive a single-mailbox
+    index keyed by message id. Recovery stamps the owner on every selected
+    row, including rows carried from other snapshots.
+    """
+    owner = getattr(item, "_export_resource_id", None)
+    external_id = parent_id if parent_id is not None else getattr(item, "external_id", None)
+    if owner is None:
+        return external_id
+    archive = item.item_type in {"ARCHIVE_ITEM", "ARCHIVE_ATTACHMENT"}
+    return str(owner), archive, external_id
+
+
 def attachment_parent(item, *, selected=None):
     """Resolve an attachment parent across the three catalog formats. Never guess on conflict."""
     meta = (getattr(item, "extra_data", None) or {}).get("parent_item_id")

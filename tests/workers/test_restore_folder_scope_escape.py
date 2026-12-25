@@ -67,10 +67,17 @@ class _CaptureSession:
         return _R()
 
 
-def test_count_snapshot_items_emits_escape_clause():
+def test_count_snapshot_items_emits_escape_clause(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
     main_mod = _load_main()
     worker = main_mod.RestoreWorker()
     sess = _CaptureSession()
+    picked = SimpleNamespace(id=uuid.uuid4(), extra_data={})
+    entity = main_mod.SnapshotItem
+    monkeypatch.setattr(main_mod, "_picked_snapshots", AsyncMock(return_value=([picked], set())))
+    monkeypatch.setattr(main_mod, "_point_read", AsyncMock(return_value=(
+        entity, entity.external_id, (), [picked.id])))
 
     total = asyncio.run(worker.count_snapshot_items(
         sess,

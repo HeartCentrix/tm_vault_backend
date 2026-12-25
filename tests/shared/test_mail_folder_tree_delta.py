@@ -169,7 +169,7 @@ def test_restore_into_the_original_path_finds_a_hidden_folder(monkeypatch):
     """Without includeHiddenFolders the lookup answers [] for an existing hidden folder (dev tenant
     2026-12-22): the restore would go on to create a folder of a name that is taken."""
     async def get(self, url, params=None, **kw):
-        return {"value": [{"id": "h"}] if "includeHiddenFolders=true" in url else []}
+        return {"value": [{"id": "h"}] if "includeHiddenFolders=true" in str(httpx.URL(url, params=params)) else []}
 
     async def post(self, url, body, **kw):
         raise AssertionError("the folder exists")

@@ -27,8 +27,8 @@ from shared import chat_trace, resource_progress
 from shared.chat_catalogue_identity import _without_url_credentials
 from shared.graph_client import EXPIRED_TOKEN_RETRY_WAIT_S, GraphClient, _auth_retry_budget, _sharepoint_quick_budget
 from shared.graph_file_reference import (
-    _guid, embedded_share_url, file_reference_path, graph_file_path, hash_readings, is_sharing_link, item_metadata_path,
-    library_target, matches_file_reference, share_path as _share_path, sharing_guid, sharing_site,
+    _guid, container_of, embedded_share_url, file_reference_path, graph_file_path, hash_readings, is_sharing_link, item_metadata_path,
+    library_target, loop_app_target, loop_file, matches_file_reference, share_path as _share_path, sharing_guid, sharing_site,
 )
 from shared.graph_ratelimit import AsyncTokenBucket, parse_retry_after, retry_wait
 
@@ -107,6 +107,11 @@ class ChatFileLookupIncomplete(ChatGraphError):
         self.request_id = getattr(error, "request_id", None)
         self.answer = getattr(error, "answer", None)
         self.target_diagnostics = {"lookup_stage": stage, "lookup_status": error.status_code}
+
+    def __copy__(self):
+        twin = ChatGraphError.__new__(type(self), *self.args)
+        twin.__dict__.update(self.__dict__)
+        return twin
 
 
 def _absent_file() -> ChatGraphError:
@@ -309,7 +314,10 @@ def _absent(error: ChatGraphError) -> bool:
 
 
 def _teams_file_link(url):
-    """Teams' documented file deep link (/l/file/{id}?...&objectUrl=<file URL>) names the file in objectUrl."""
+    """Teams' documented file deep link (/l/file/{id}?...&objectUrl=<file URL>) names the file in objectUrl; the Loop
+    app's address holds the SharePoint one."""
+    if loop := loop_app_target(url):
+        return loop
     if isinstance(url, str):
         try:
             parsed = urlsplit(url.strip(" "))
@@ -569,6 +577,7 @@ class StrictChatGraphSource:
         self._share_sites: dict[str, dict] = {}
         self._owner_sites: dict[tuple[str, str], list[dict]] = {}
         self._site_drives: dict[tuple, dict | ChatGraphError] = {}
+        self._asking: dict[tuple, asyncio.Lock] = {}
         self._page_libraries: set[str] = set()
         self._deleted_users: list[dict] | None = None
         self._downloads = asyncio.Semaphore(_DOWNLOAD_SLOTS)
@@ -964,8 +973,8 @@ class StrictChatGraphSource:
         """Only Graph can authorize a SharePoint destination for the pinned tenant. ``path``: "" is the root site."""
         origin = "https://" + host + path
         if origin not in self._share_sites:
-            site = await self._json(f"{self._client.GRAPH_URL}/sites/{host}" + (":" + path if path else ""),
-                                    params={"$select": "id,webUrl,sharepointIds"})
+            site = await self._container(host, path) if container_of(path) else await self._json(
+                f"{self._client.GRAPH_URL}/sites/{host}" + (":" + path if path else ""), params={"$select": "id,webUrl,sharepointIds"})
             ids = site.get("sharepointIds")
             if (not isinstance(ids, dict) or not site.get("id") or not ids.get("siteId") or not ids.get("webId")
                     or str(ids.get("tenantId")).lower() != str(self._initial_tenant).lower()
@@ -973,6 +982,21 @@ class StrictChatGraphSource:
                 raise ChatFileLookupIncomplete("sharing_site", error)
             self._share_sites[origin] = site
         return self._share_sites[origin]
+
+    async def _container(self, host, path):
+        """The site of an embedded container (Loop), asked for once in this run whatever Microsoft answers, a throttle and an
+        outage too: thousands of messages can link into one container."""
+        key = (host, path.lower())
+        if key not in self._site_drives:
+            try:
+                found = await self._json(f"{self._client.GRAPH_URL}/sites/{host}:{path}", params={"$select": "id,webUrl,sharepointIds"})
+            except ChatGraphError as exc:
+                found = copy(await self._closed_site(urlsplit(f"https://{host}{path}"), path.split("/")[1:], exc) or exc)
+            self._site_drives[key] = found
+        found = self._site_drives[key]
+        if isinstance(found, ChatGraphError):
+            raise copy(found)
+        return found
 
     async def _sites_of_owner(self, host, short_name, error):
         """The OneDrive sites of the accounts ``/:x:/p/<short name>/`` can mean: the sign-in name before the "@" with
@@ -1068,6 +1092,8 @@ class StrictChatGraphSource:
         parsed = urlsplit(link)
         if not is_sharing_link(parsed):
             return await self._moved_file(parsed, file_id, error)
+        if missing and loop_file(parsed) and not self._client._load_sharepoint_cert():
+            raise error   # asked for by the id in the link, in every library of its site (_recover_share); no other way to look
         segments = sharing_site(parsed)
         if segments is None:
             # Nobody asked for the file: never "missing". A 400 keeps Microsoft's own codes, and stays open as it is.
@@ -1176,10 +1202,15 @@ class StrictChatGraphSource:
             if error.status_code == 404:
                 raise ChatFileLookupIncomplete("viewer_selector", error) from None
             raise _route_end(error, "viewer_selector") from None
+        loop = None if segments else loop_file(parsed)
+        if loop:
+            segments, guid = loop   # the link carries its file's own id: no certificate is needed to look for it
+        elif not segments and (site := sharing_site(parsed)) and (error.status_code == 423 or site[0].lower() == "contentstorage"):
+            # Which file is locked or refused is unknown, but not in which site. A container (Loop) is asked at once: when
+            # it is closed, it is the reason for any answer to a link into it, and what the next runs ask for.
+            segments = site
         if error.status_code == 404 and not segments:
             raise error
-        if error.status_code == 423 and not segments:
-            segments = sharing_site(parsed) or []   # which file is locked is unknown, but not in which site
         # A 423 already establishes a lock. Do not infer a foreign tenant
         # from an additional host probe or convert this lock to a missing file.
         if error.status_code != 423 and await self._foreign_host(parsed.hostname):
@@ -1187,7 +1218,7 @@ class StrictChatGraphSource:
             external.code = EXTERNAL_TENANT_FILE
             raise external from None
         try:
-            return await self._resolve_by_path(parsed, segments, guid, error)
+            return await self._resolve_by_path(parsed, segments, guid, _absent_file() if loop else error)
         except ChatGraphError as failure:
             if failure is error and _reference_denied(error) and error.status_code == 400 and not is_sharing_link(parsed):
                 await self._refuse_page(source_url, error)
@@ -1284,7 +1315,10 @@ class StrictChatGraphSource:
         answered (also when it is gone: its files get a new answer). Any other failure is raised: unknown."""
         parsed = urlsplit(site)
         try:
-            await self._json(f"{self._client.GRAPH_URL}/sites/{parsed.hostname}:{parsed.path}", params={"$select": "id"})
+            if container_of(parsed.path):
+                await self._container(parsed.hostname, parsed.path)
+            else:
+                await self._json(f"{self._client.GRAPH_URL}/sites/{parsed.hostname}:{parsed.path}", params={"$select": "id"})
         except ChatGraphError as exc:
             if exc.status_code in (403, 423) and not getattr(exc, "retry_after", None):
                 return None
@@ -1308,45 +1342,60 @@ class StrictChatGraphSource:
                 self._foreign_hosts[host] = True
         return self._foreign_hosts[host]
 
+    async def _list_libraries(self, key, parsed, segments, verified_site, container=None):
+        """The libraries of a site into _site_drives, or Microsoft's answer that there are none to look in."""
+        site_path = "/".join(quote(part, safe="") for part in segments[:2])
+        site = None
+        try:
+            site = verified_site or await (self._container(parsed.hostname, container) if container else
+                                           self._json(f"{self._client.GRAPH_URL}/sites/{parsed.hostname}:/{site_path}"))
+            libraries = {}
+            async for page in self._pages(f"/sites/{_component(site.get('id'))}/drives",
+                                          params={"$select": "id,webUrl,system"}):   # system: also hidden ones
+                for drive in page:
+                    location = urlsplit(drive.get("webUrl") or "")
+                    if location.hostname == parsed.hostname:
+                        path = tuple(unquote(part).lower() for part in location.path.split("/") if part)
+                        if path[-1:] == ("sitepages",):
+                            self._page_libraries.add(drive["id"])
+                        elif "system" in drive:
+                            continue
+                        libraries[path] = drive["id"]
+        except ChatGraphError as exc:
+            closed = await self._closed_site(parsed, segments, exc)
+            if closed is not None:
+                self._site_drives[key] = closed
+                raise copy(closed) from None
+            if exc.status_code not in (403, 404) or getattr(exc, "retry_after", None):
+                raise  # Preserve throttling/outage instead of reporting a missing share.
+            if site is not None and exc.status_code == 404:
+                # The site exists. A failure listing its drives, even on a
+                # later page, says nothing about the file or the other drives.
+                raise ChatFileLookupIncomplete("library_list", exc) from None
+            # Keep safe provider fields without retaining a traceback, credentials
+            # or any attachment-specific diagnostics from a subsequent raise.
+            self._site_drives[key] = copy(exc)
+        else:
+            self._site_drives[key] = libraries
+
     async def _resolve_by_path(self, parsed, segments, guid, denied: ChatGraphError, *, verified_site=None) -> dict:
         """Resolve a failed share through the verified libraries of its owning site."""
         if not segments and verified_site is None:
             raise _route_end(denied, "no_library_path")
         # A direct link's site is its first two segments; a verified site may lie deeper or be the root.
         key = (parsed.hostname, *(segments[:2] if verified_site is None else segments))
-        if key not in self._site_drives:
-            site_path = "/".join(quote(part, safe="") for part in segments[:2])
-            site = None
-            try:
-                site = verified_site or await self._json(f"{self._client.GRAPH_URL}/sites/{parsed.hostname}:/{site_path}")
-                libraries = {}
-                async for page in self._pages(f"/sites/{_component(site.get('id'))}/drives",
-                                              params={"$select": "id,webUrl,system"}):   # system: also hidden ones
-                    for drive in page:
-                        location = urlsplit(drive.get("webUrl") or "")
-                        if location.hostname == parsed.hostname:
-                            path = tuple(unquote(part).lower() for part in location.path.split("/") if part)
-                            if path[-1:] == ("sitepages",):
-                                self._page_libraries.add(drive["id"])
-                            elif "system" in drive:
-                                continue
-                            libraries[path] = drive["id"]
-            except ChatGraphError as exc:
-                closed = await self._closed_site(parsed, segments, exc)
-                if closed is not None:
-                    self._site_drives[key] = closed
-                    raise copy(closed) from None
-                if exc.status_code not in (403, 404) or getattr(exc, "retry_after", None):
-                    raise  # Preserve throttling/outage instead of reporting a missing share.
-                if site is not None and exc.status_code == 404:
-                    # The site exists. A failure listing its drives, even on a
-                    # later page, says nothing about the file or the other drives.
-                    raise ChatFileLookupIncomplete("library_list", exc) from None
-                # Keep safe provider fields without retaining a traceback, credentials
-                # or any attachment-specific diagnostics from a subsequent raise.
-                self._site_drives[key] = copy(exc)
-            else:
-                self._site_drives[key] = libraries
+        container = container_of("/" + "/".join(segments))
+        if container:   # its libraries too are asked for once in this run, whatever the answer (_container): one link at a time
+            async with self._asking.setdefault(key, asyncio.Lock()):
+                if key not in self._site_drives:
+                    try:
+                        await self._list_libraries(key, parsed, segments, verified_site, container)
+                    except ChatGraphError as exc:
+                        self._site_drives[key] = copy(exc)
+            if isinstance(self._site_drives[key], ChatGraphError):
+                raise copy(self._site_drives[key])
+        elif key not in self._site_drives:
+            await self._list_libraries(key, parsed, segments, verified_site)
         drives = self._site_drives[key]
         if isinstance(drives, ChatGraphError):
             if drives.status_code == 404 or denied.status_code == 404 or isinstance(drives, GraphSourceRefused):

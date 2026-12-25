@@ -220,18 +220,20 @@ def test_scoped_missing_event_value_uses_identical_file_metadata_only(fault):
             _run(read)
 
 
-@pytest.mark.parametrize("status", [403, 404])
-def test_mail_attachment_listing_rechecks_parent_before_skipping(status):
+@pytest.mark.parametrize("status, code", [(403, "ErrorAccessDenied"), (404, "ErrorItemNotFound"), (404, "MailboxNotEnabledForRESTAPI")])
+def test_mail_attachment_listing_rechecks_parent_before_skipping(status, code):
+    """Only "item not found" means that the message is gone: a mailbox that is away answers 404 to everything."""
     from unittest.mock import AsyncMock
     from shared.graph_client import GraphClient
 
     client = GraphClient("app", "unused", "tenant")
     missing = _missing("https://graph.microsoft.com/", status)
+    missing.response = httpx.Response(status, json={"error": {"code": code}}, request=missing.request)
     client._get = AsyncMock(side_effect=[missing, {"id": "m+", "attachments": [{"id": "kept"}]}])
     assert _run(client.list_message_attachments("u", "m+")) == [{"id": "kept"}]
     assert client._get.await_args.args[0].endswith("/users/u/messages/m%2B")
     client._get = AsyncMock(side_effect=missing)
-    if status == 403:
+    if code != "ErrorItemNotFound":
         with pytest.raises(httpx.HTTPStatusError):
             _run(client.list_message_attachments("u", "m+"))
     else:

@@ -181,6 +181,8 @@ class Base(DeclarativeBase):
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     async with async_session_factory() as session:
+        from shared.admin_audit import watch
+        watch(session)
         try:
             yield session
             await session.commit()

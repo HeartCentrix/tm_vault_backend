@@ -886,6 +886,19 @@ async def test_retention_can_delete_the_backups_that_later_ones_with_an_open_tre
     assert (b.status, b.stored.keys() - made[-1].stored.keys() - {'p1', 'p2'}, [i for i in b.exported if i[:2] == 'i.']) == ('COMPLETED', set(), [])
 
 
+async def test_only_the_first_backup_left_takes_over_the_rows_of_a_deleted_one(store, monkeypatch, worker_module):
+    """The first is PARTIAL for more than its tree: it may not take them over and cannot point at a younger one, so they stay."""
+    from shared.retention_cleanup import _delete_snapshots
+    made = [await go(store, monkeypatch, worker_module, Dumpster(**what)) for what in ({}, PURGES_OPEN, PURGES_OPEN)]
+    async with store.factory.begin() as db:
+        await db.execute(text("UPDATE snapshots SET extra_data=(extra_data::jsonb - 'archive_recoverable_open')::json WHERE id=:s"), {'s': made[1].id})
+    for doomed, gone in (({made[0].id}, 0), ({made[0].id, made[1].id}, 2)):
+        async with store.factory.begin() as db:
+            await db.execute(text('SET CONSTRAINTS ALL DEFERRED'))
+            assert await _delete_snapshots(db, doomed) == gone
+        assert [await rows(store, b.snapshot) for b in made[gone:]] == [b.stored for b in made[gone:]]
+
+
 @pytest.mark.parametrize('how', ['begin_resume', 'recover'])
 @pytest.mark.parametrize('status,flag,state', [('PARTIAL', True, 'COMPLETED'), ('PARTIAL', False, 'PARTIAL'), ('FAILED', True, 'PARTIAL')],
                          ids=['only the tree is open', 'a gap of its own', 'failed'])

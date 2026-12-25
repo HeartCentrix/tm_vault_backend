@@ -69,14 +69,14 @@ def _validate_retry_delay(value) -> int:
     return v
 
 
-async def get_app_settings(db) -> dict:
+async def get_app_settings(db, *, for_update=False) -> dict:
     """Return the singleton settings row, seeding defaults if it is missing."""
     row = (
         await db.execute(
             text(
                 "SELECT discovery_time, timezone, "
                 "       job_retry_max, job_retry_delay_minutes "
-                "  FROM app_settings WHERE id = 1"
+                "  FROM app_settings WHERE id = 1" + (" FOR UPDATE" if for_update else "")
             )
         )
     ).first()

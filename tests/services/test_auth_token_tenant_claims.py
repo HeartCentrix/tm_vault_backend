@@ -240,3 +240,19 @@ def test_m365_tenants_sort_ahead_of_azure_in_the_claim():
     m365_rank = order_by.index("M365")
     # The M365 arm must rank 0 (i.e. sort first), not merely be mentioned.
     assert "0" in order_by[m365_rank:m365_rank + 40]
+
+
+def test_logout_uses_verified_identity_only(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    emit = Mock()
+    monkeypatch.setattr(_auth, "emit_audit_event_bg", emit)
+    monkeypatch.setattr(_auth, "_clear_auth_cookies", lambda _: None)
+    monkeypatch.setattr(_auth, "decode_token", lambda *a, **kw: {"sub": "fixture", "email": "operator@example.invalid"})
+    asyncio.run(_auth.logout(None, SimpleNamespace(cookies={})))
+    assert emit.call_args.kwargs["actor_type"] == "UNKNOWN"
+    asyncio.run(_auth.logout(None, SimpleNamespace(cookies={"refresh_token": "fixture"})))
+    assert emit.call_args.kwargs["actor_id"] == "fixture"
+    assert emit.call_args.kwargs["actor_email"] == "operator@example.invalid"

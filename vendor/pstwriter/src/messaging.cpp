@@ -814,10 +814,7 @@ TcResult buildFolderFaiContentsTc()
 //        must be non-empty so the HNID has bytes to point at — same
 //        M11-K P5 constraint as the pre-M10 stub).
 //   * 0x10xx Hash buckets                  PtypBinary
-//        One property per non-empty bucket (bucket index = dispid % 251).
-//        Each value is the same 8-byte NAMEID shape as the entry stream;
-//        all 5 dispids hash to distinct buckets so each property holds
-//        exactly one entry. PidTag id = 0x1000 + bucket_index.
+//        Each non-empty bucket contains one or more 8-byte NAMEIDs.
 //
 // All buffers are emitted via PropStorageHint::Auto so buildPropertyContext
 // picks inline vs. HN storage. Binary props >4 bytes always promote to HN
@@ -877,6 +874,16 @@ constexpr NamedPropEntry kNamedProps[] = {
     { 0x8206u, kLidFExceptionalBody,             kPsetidAppointmentWGuid },
     // ---- TM-10: contact photo (PSETID_Address) ----
     { 0x8015u, kLidHasPicture,                   kPsetidAddressWGuid     },
+    { 0x8090u, kLidEmail2DisplayName,            kPsetidAddressWGuid     },
+    { 0x8092u, kLidEmail2AddressType,            kPsetidAddressWGuid     },
+    { 0x8093u, kLidEmail2EmailAddress,           kPsetidAddressWGuid     },
+    { 0x8094u, kLidEmail2OriginalDisplayName,    kPsetidAddressWGuid     },
+    { 0x8095u, kLidEmail2OriginalEntryId,        kPsetidAddressWGuid     },
+    { 0x80A0u, kLidEmail3DisplayName,            kPsetidAddressWGuid     },
+    { 0x80A2u, kLidEmail3AddressType,            kPsetidAddressWGuid     },
+    { 0x80A3u, kLidEmail3EmailAddress,           kPsetidAddressWGuid     },
+    { 0x80A4u, kLidEmail3OriginalDisplayName,    kPsetidAddressWGuid     },
+    { 0x80A5u, kLidEmail3OriginalEntryId,        kPsetidAddressWGuid     },
 };
 constexpr size_t kNamedPropsCount =
     sizeof(kNamedProps) / sizeof(kNamedProps[0]);
@@ -922,45 +929,18 @@ PcResult buildNameToIdMapPc(Nid firstSubnodeNid)
     // resolves the slot (M11-K P5 constraint).
     static constexpr array<uint8_t, 4> kStreamStringStub{};
 
-    // ---- Hash bucket payloads (one per non-empty bucket) ----
-    //
-    // Numeric named-property bucket: `dispid % bucket_count`. Per
-    // [MS-PST] §2.4.7, buckets that contain entries are stored as
-    // PtypBinary properties at PidTag id (0x1000 + bucket_index). Each
-    // bucket entry has the same 8-byte NAMEID layout as the entry
-    // stream. We assume each bucket carries exactly one entry — if two
-    // dispids collide, throw so the caller adds multi-entry support
-    // (rather than silently emitting an ambiguous map).
-    struct BucketBuf {
-        uint16_t                   tagId;   // 0x1000 + bucket_index
-        array<uint8_t, 8>          bytes;
-    };
-    array<BucketBuf, kNamedPropsCount> buckets{};
+    // [MS-PST] 2.4.7.5. wGuid already packs the GUID index and name kind.
+    // Retain every NAMEID when multiple properties share a bucket.
+    array<vector<uint8_t>, kNameidBucketCount> buckets;
     for (size_t i = 0; i < kNamedPropsCount; ++i) {
-        const uint32_t bucketIdx =
-            kNamedProps[i].dispid % kNameidBucketCount;
-        buckets[i].tagId = static_cast<uint16_t>(0x1000u + bucketIdx);
-        const uint16_t wPropIdx = static_cast<uint16_t>(
-            kNamedProps[i].localId - 0x8000u);
-        encodeNameidEntry(buckets[i].bytes.data(),
-                          kNamedProps[i].dispid,
-                          kNamedProps[i].wGuid,
-                          wPropIdx);
-    }
-    for (size_t i = 0; i < kNamedPropsCount; ++i) {
-        for (size_t j = i + 1; j < kNamedPropsCount; ++j) {
-            if (buckets[i].tagId == buckets[j].tagId) {
-                throw std::logic_error(
-                    "buildNameToIdMapPc: named-prop dispids hash to the "
-                    "same bucket; need multi-entry bucket support");
-            }
-        }
+        const auto& entry = kNamedProps[i];
+        auto& bucket = buckets[(entry.dispid ^ entry.wGuid) % kNameidBucketCount];
+        const auto* record = streamEntry.data() + 8u * i;
+        bucket.insert(bucket.end(), record, record + 8);
     }
 
-    // ---- Property descriptor array (4 streams + N buckets) ----
-    constexpr size_t kPropCount = 4 + kNamedPropsCount;
-    array<PcProperty, kPropCount> props{};
-
+    vector<PcProperty> props(4);
+    props.reserve(4 + kNamedPropsCount);
     props[0] = { 0x0001u, PropType::Int32,
                  bucketCountBytes.data(), 4u, PropStorageHint::Auto };
     props[1] = { 0x0002u, PropType::Binary,
@@ -972,10 +952,12 @@ PcResult buildNameToIdMapPc(Nid firstSubnodeNid)
     props[3] = { 0x0004u, PropType::Binary,
                  kStreamStringStub.data(), kStreamStringStub.size(),
                  PropStorageHint::Auto };
-    for (size_t i = 0; i < kNamedPropsCount; ++i) {
-        props[4 + i] = { buckets[i].tagId, PropType::Binary,
-                         buckets[i].bytes.data(), buckets[i].bytes.size(),
-                         PropStorageHint::Auto };
+    for (size_t i = 0; i < buckets.size(); ++i) {
+        const auto& bytes = buckets[i];
+        if (!bytes.empty()) {
+            props.push_back({static_cast<uint16_t>(0x1000u + i), PropType::Binary,
+                             bytes.data(), bytes.size(), PropStorageHint::Auto});
+        }
     }
 
     return buildPropertyContext(props.data(), props.size(), firstSubnodeNid);

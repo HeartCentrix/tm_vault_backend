@@ -4,10 +4,12 @@ snapshot, and every reader sees base + overlay through snapshot_items_effective(
 Rohit, 2026-11-05: 7,085 rows copied forward for one new message (245 s of a 464 s run)."""
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
+import random
 import re
 from uuid import uuid4
 
@@ -822,6 +824,106 @@ async def test_overlay_new_item_count_reads_only_the_overlays_own_rows(twin):
     assert read < base_rows, f"read {read} snapshot_items tuples for {base_rows} base rows"
 
 
+async def _large_history(db, n=3000):
+    """A full backup of ``n`` messages, the last backup on top of it with ``n`` rows of its own, and an open one with a
+    few. The statistics know the first two: for Postgres the open one has a single row. Ids as long as Microsoft's."""
+    rid = await db.resource()
+    base, _ = await db.snapshot(rid, models.SnapshotStatus.COMPLETED, item_count=n)
+    prior, _ = await db.snapshot(rid, models.SnapshotStatus.COMPLETED, overlay_base_id=base, item_count=2 * n)
+    async with db.factory.begin() as session:
+        for sid, first in ((base, 0), (prior, n // 2)):
+            for kind, name, step in (("EMAIL", "'m' || lpad(i::text, 140, '0')", 1), ("EMAIL_ATTACHMENT", "'m' || lpad(i::text, 140, '0') || '::1'", 5)):
+                await session.execute(text(
+                    "INSERT INTO snapshot_items (id, snapshot_id, tenant_id, backend_id, item_type, external_id, parent_external_id, name, "
+                    "folder_path, content_size, metadata, is_deleted) SELECT gen_random_uuid(), :s, :t, :b, CAST(:k AS varchar), "
+                    f"{name}, CASE WHEN :k = 'EMAIL' THEN NULL ELSE split_part({name}, '::', 1) END, 'n', 'Inbox', 10, "
+                    "json_build_object('raw', json_build_object('id', i, 'hasAttachments', i % 5 = 0)), false "
+                    "FROM generate_series(CAST(:first AS int), CAST(:last AS int), CAST(:step AS int)) i"),
+                    {"s": sid, "t": db.tenant, "b": db.backend, "k": kind, "first": first, "last": first + n - 1, "step": step})
+        await session.execute(text("INSERT INTO snapshot_overlay_removals (snapshot_id, item_type, external_id) "
+                                   "SELECT :p, 'EMAIL', 'm' || lpad(i::text, 140, '0') FROM generate_series(1, 50) i"), {"p": prior})
+        await session.execute(text("ANALYZE snapshot_items"))
+        await session.execute(text("ANALYZE snapshot_overlay_removals"))
+    return rid, base, prior
+
+
+async def _rows_read(db):
+    """snapshot_items rows read by everybody so far. A connection reports them when it ends."""
+    await db.factory.kw["bind"].dispose()
+    await asyncio.sleep(1.5)
+    async with db.factory() as session:
+        return int(await session.scalar(text(
+            "SELECT COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0) FROM pg_stat_user_tables "
+            "WHERE relname = 'snapshot_items' AND schemaname = current_schema()")) or 0)
+
+
+@pytest.mark.parametrize("step", ["what changed", "the totals", "what is new", "the full copy in pieces", "the full copy at once"])
+async def test_a_large_closing_reads_each_row_a_few_times(db, carry, monkeypatch, step):
+    """Asked "does the new backup have this message?" for each message, Postgres took the new backup for one row and read
+    all of it each time: 18 minutes for 9 % of a mailbox of 1,000,000."""
+    from shared import mail_overlay
+    n = 3000
+    rid, base, prior = await _large_history(db, n)
+    target, job = await db.snapshot(rid)
+    monkeypatch.setenv("MAIL_OVERLAY_MAX_AGE_DAYS", "0")
+    monkeypatch.setitem(mail_overlay._pieces.__kwdefaults__, "size", 500)
+    counted = {}
+
+    async def measured(name, call):
+        before = await _rows_read(db)
+        result = await call()
+        counted[name] = await _rows_read(db) - before
+        return result
+    if step == "the full copy at once":
+        assert await measured(step, lambda: carry(tenant_id=str(db.tenant), resource_id=str(rid), target_snapshot_id=str(target),
+                                                  current_job_id=job, overlay=False))
+    else:
+        assert await measured("what changed", lambda: mail_overlay.try_mail_overlay(
+            db.factory, resource_id=rid, target_snapshot_id=target, current_job_id=job, compact=False))
+    if step == "the totals":
+        async def totals():
+            async with db.factory() as session:
+                return await mail_overlay.mail_totals(session, target, base, ("EMAIL_ATTACHMENT",))
+        assert (await measured(step, totals))[0] > n
+    if step == "what is new":
+        async def new():
+            async with db.factory() as session:
+                return await _worker_module().BackupWorker._compute_snapshot_delta_from_prior(
+                    session, target, rid, 1, 1, current_job_id=job, in_pieces=True)
+        assert await measured(step, new) == (0, 0)
+    if step == "the full copy in pieces":
+        assert await measured(step, lambda: mail_overlay.compact_mail_overlay(db.factory, rid, target))
+    assert counted[step] < 60 * n, f"{counted[step]} rows read for a mailbox of {n}"
+    assert await db.effective(target) == await db.effective(prior)
+
+
+async def test_a_full_copy_in_pieces_stops_when_the_backup_is_cancelled(db, monkeypatch):
+    """The clean-up of a cancel deletes the backup's rows while the copy would go on writing them."""
+    from shared import mail_overlay
+    rid, base, prior = await _large_history(db, 3000)
+    target, job = await db.snapshot(rid)
+    assert await mail_overlay.try_mail_overlay(db.factory, resource_id=rid, target_snapshot_id=target, current_job_id=job, compact=False)
+    monkeypatch.setenv("MAIL_OVERLAY_MAX_AGE_DAYS", "0")
+    monkeypatch.setitem(mail_overlay._pieces.__kwdefaults__, "size", 200)
+    seen = []
+
+    async def rows():
+        async with db.factory() as session:
+            return await session.scalar(text("SELECT count(*) FROM snapshot_items WHERE snapshot_id = :s"), {"s": target})
+
+    async def after_a_piece():
+        seen.append(await rows())
+        if len(seen) == 2:
+            async with db.factory.begin() as session:
+                await session.execute(text("UPDATE snapshots SET extra_data = (extra_data::jsonb || '{\"cancelled_at\": \"now\"}')::json WHERE id = :s"),
+                                      {"s": target})
+    monkeypatch.setattr(mail_overlay, "progressed", after_a_piece)
+
+    assert await mail_overlay.compact_mail_overlay(db.factory, rid, target) is False
+
+    assert len(seen) == 2 and seen[0] < seen[1] == await rows()
+
+
 # ── Attachments a PARTIAL backup never captured ─────────────────────────────────────────────────
 
 async def _gap_history(db, base_status, *, overlay=False, tracked=False):
@@ -870,6 +972,86 @@ async def test_incremental_retries_attachments_its_partial_history_never_capture
     assert await _heal(db, rid, target, job) == ["b", "d", "e"]   # d: its throttled download is fetched again
     assert await _heal(db, rid, target, job, folder_ids=["F1"]) == ["b", "d"]   # a shard heals its own folders
     assert len(await _heal(db, rid, target, job, limit=1)) == 1
+
+
+_GAPS_AS_BEFORE = """
+    SELECT e.external_id FROM snapshot_items_effective(:s) e
+     WHERE e.item_type = 'EMAIL' AND e.metadata->>'attachments_skipped' IS NULL
+       AND (CAST(:f AS text) IS NULL OR e.metadata->'raw'->>'parentFolderId' = :f)
+       AND (((e.metadata->'raw'->>'hasAttachments' = 'true' OR e.metadata->'raw'->>'_tmvAttachmentHint' IS NOT NULL)
+             AND e.external_id NOT IN (SELECT COALESCE(a.parent_external_id, split_part(a.external_id, '::', 1))
+                 FROM snapshot_items_effective(:s) a WHERE a.item_type = 'EMAIL_ATTACHMENT'))
+         OR e.external_id IN (SELECT COALESCE(u.parent_external_id, split_part(u.external_id, '::', 1))
+                 FROM snapshot_items_effective(:s) u WHERE u.item_type = 'EMAIL_ATTACHMENT' AND u.metadata->>'resolved' = 'false'
+                  AND COALESCE(u.metadata->>'permanent', '') <> 'true'
+                  AND COALESCE(u.metadata->>'attachment_kind', '') NOT LIKE '%referenceAttachment'))"""
+
+
+async def test_the_gaps_found_are_the_same_as_with_the_older_query(db):
+    from shared.mail_snapshot_reuse import _gap_messages
+    rng, found = random.Random(210), 0
+    for _ in range(12):
+        rid = await db.resource()
+        base, _ = await db.snapshot(rid, models.SnapshotStatus.PARTIAL)
+        prior, _ = await db.snapshot(rid, models.SnapshotStatus.PARTIAL, overlay_base_id=base)
+        rows, removed = [], []
+        for sid in (base, prior):
+            for n in range(60):
+                if rng.random() < .3:
+                    continue
+                mid = f"m{n}"
+                raw = {"id": mid, "parentFolderId": rng.choice(["F1", "F2"]), "hasAttachments": rng.random() < .6}
+                if rng.random() < .2:
+                    raw["_tmvAttachmentHint"] = {"minimum": 1}
+                rows.append((sid, "EMAIL", mid, None, {"raw": raw, **({"attachments_skipped": "x"} if rng.random() < .1 else {})}))
+                for k in range(rng.choice([0, 0, 1, 2])):       # some of a message that is not there, some without the parent's column
+                    of = mid if rng.random() < .9 else f"gone{n}"
+                    meta = {"resolved": rng.random() < .6, **({"permanent": True} if rng.random() < .2 else {}),
+                            **({"attachment_kind": "#microsoft.graph.referenceAttachment"} if rng.random() < .2 else {})}
+                    rows.append((sid, "EMAIL_ATTACHMENT", f"{of}::{sid.hex[:4]}{k}", of if rng.random() < .7 else None, meta))
+                if sid == prior and rng.random() < .2:
+                    removed.append(("EMAIL", f"m{rng.randrange(60)}"))
+        async with db.factory.begin() as session:
+            for sid, kind, ext, parent, meta in rows:
+                session.add(models.SnapshotItem(snapshot_id=sid, tenant_id=db.tenant, backend_id=db.backend, item_type=kind, external_id=ext,
+                                                parent_external_id=parent, name="n", folder_path="Inbox", extra_data=meta))
+            for kind, ext in set(removed):
+                await session.execute(text("INSERT INTO snapshot_overlay_removals (snapshot_id, item_type, external_id) VALUES (:s, :k, :e)"),
+                                      {"s": prior, "k": kind, "e": ext})
+        async with db.factory() as session:
+            for sid in (base, prior):
+                for folder in (None, "F1"):
+                    before = sorted(await session.scalars(text(_GAPS_AS_BEFORE), {"s": sid, "f": folder}))
+                    now = sorted(m["id"] for m in await _gap_messages(session, sid, folder_ids=folder and [folder], limit=1000))
+                    assert now == before
+                    assert len(await _gap_messages(session, sid, folder_ids=folder and [folder], limit=3)) == min(3, len(before))
+                    found += len(before)
+    assert found > 200
+
+
+def _rows_handled(plan):
+    """Rows that all steps of an executed plan passed on, read again or compared."""
+    loops = plan["Actual Loops"]
+    return (loops * (plan["Actual Rows"] + plan.get("Rows Removed by Join Filter", 0) + plan.get("Rows Removed by Filter", 0))
+            + sum(_rows_handled(p) for p in plan.get("Plans", ())))
+
+
+async def test_the_gap_query_of_a_large_mailbox_compares_no_message_with_every_attachment(db):
+    """1,000,000 messages with 200,000 attachments: not finished after 13 minutes, and that turn has no time limit."""
+    from sqlalchemy import event
+    from shared.mail_snapshot_reuse import _gap_messages
+    n = 10000
+    _, _, prior = await _large_history(db, n)
+    asked = []
+    event.listen(db.factory.kw["bind"].sync_engine, "before_cursor_execute",
+                 lambda c, cursor, statement, params, context, many: asked.append((statement, params)))
+    async with db.factory() as session:
+        await session.execute(text("SET LOCAL work_mem = '64kB'"))      # the list of attachments does not fit
+        await _gap_messages(session, prior)
+        connection = (await (await session.connection()).get_raw_connection()).driver_connection
+        for statement, params in [q for q in asked if "snapshot_items" in q[0]]:
+            plan = (await connection.fetchval("EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + statement, *params))[0]["Plan"]
+            assert (handled := _rows_handled(plan)) < 120 * n, f"each message was compared with every attachment: {handled}"
 
 
 async def _extra(db, sid):

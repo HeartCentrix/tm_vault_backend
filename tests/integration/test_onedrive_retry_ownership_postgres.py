@@ -115,6 +115,16 @@ async def test_claim_waits_until_foreground_is_terminal_and_quiet(store, bw, mon
     assert (await state(store, env))[0].attempt_count == 0
 
 
+async def test_a_backup_kept_when_its_job_was_cancelled_still_gets_its_files(store, bw, monkeypatch):
+    """Nobody else fetches them: the next backup may start behind them (onedrive_delta_resume)."""
+    env = await prepare(store, bw, monkeypatch, snapshot_status=models.SnapshotStatus.PARTIAL)
+    async with store.factory.begin() as session:
+        (await session.get(models.Job, env.job_id)).status = models.JobStatus.CANCELLED
+    await env.drain()
+    row, item, _ = await state(store, env)
+    assert row.status == "RESCUED" and item.blob_path == env.transfers[0]
+
+
 async def test_claim_consumes_budget_once_and_exhaustion_cannot_be_reopened(store, bw, monkeypatch):
     env = await prepare(store, bw, monkeypatch, attempts=2)
     seen = []

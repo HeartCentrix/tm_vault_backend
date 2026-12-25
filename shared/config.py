@@ -563,6 +563,9 @@ class Settings:
         # Default on: folder-tree preserving ZIP + single-file raw stream
         # for Download flows. Disable per env for rollback only.
         self.EXPORT_ONEDRIVE_V2_ENABLED = os.getenv("EXPORT_ONEDRIVE_V2_ENABLED", "true").lower() in ("true", "1", "yes")
+        # Hours a finished export (ZIP, PST, file, chat) can be downloaded; then the link answers 410 and a new
+        # export is needed. Unset or 0: never expires. The backup itself is never affected.
+        self.EXPORT_DOWNLOAD_EXPIRY_HOURS = int(os.getenv("EXPORT_DOWNLOAD_EXPIRY_HOURS") or 0)
         self.EXPORT_ONEDRIVE_MISSING_POLICY = os.getenv("EXPORT_ONEDRIVE_MISSING_POLICY", "skip").lower()
         self.EXPORT_ONEDRIVE_INCLUDE_VERSIONS = os.getenv("EXPORT_ONEDRIVE_INCLUDE_VERSIONS", "false").lower() in ("true", "1", "yes")
         self.EXPORT_ONEDRIVE_MAX_FILE_BYTES = int(os.getenv("EXPORT_ONEDRIVE_MAX_FILE_BYTES", str(200 * 1024 * 1024 * 1024)))

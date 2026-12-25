@@ -250,6 +250,9 @@ class BulkAssignRequest(BaseModel):
     policyId: str
     filter: Optional[BulkAssignFilter] = None
     dryRun: bool = False
+    # Opt-in for clients that confirm the exact expanded selection before writing.
+    guardScope: bool = False
+    expectedScope: Optional[str] = None
 
 
 class BulkUnassignRequest(BaseModel):
@@ -279,12 +282,15 @@ class JobResponse(BaseModel):
     bytesProcessed: Optional[int] = None
     snapshotsTotal: Optional[int] = None
     snapshotsCompleted: Optional[int] = None
+    snapshotsPartial: Optional[int] = None
     snapshotsFailed: Optional[int] = None
     snapshotsInProgress: Optional[int] = None
     copy_work: Optional[Dict[str, Any]] = None
     # Export/restore: attachments never captured at backup time, written as placeholders.
     unavailableAttachmentCount: Optional[int] = None
-    # RESTORE/EXPORT: counts, manual actions and why it ended PARTIAL (shared.job_outcome).
+    exportExpiresAt: Optional[str] = None
+    exportExpired: Optional[bool] = None
+    # Recovery counts, manual actions and partial job summaries (shared.job_outcome).
     outcome: Optional[Dict[str, Any]] = None
 
 

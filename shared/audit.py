@@ -165,13 +165,24 @@ def _resource_name(resource: Any) -> Optional[str]:
     )
 
 
+def principal_actor(principal):
+    """Audit fields from the verified request dependency, never the backup body."""
+    if isinstance(principal, dict):
+        if principal.get("_principal") == "internal":
+            return {"actor_type": "SYSTEM", "actor_id": None, "actor_email": None}
+        if principal.get("id"):
+            return {"actor_type": "USER", "actor_id": str(principal["id"]),
+                    "actor_email": principal.get("email") or None}
+    return {"actor_type": "UNKNOWN", "actor_id": None, "actor_email": None}
+
+
 async def emit_backup_triggered(
     *,
     job: Any,
     resource: Any = None,
     tenant: Any = None,
     trigger_label: str = "MANUAL",
-    actor_type: str = "USER",
+    actor_type: str = "UNKNOWN",
     actor_id: Optional[str] = None,
     actor_email: Optional[str] = None,
     batch_resource_count: Optional[int] = None,

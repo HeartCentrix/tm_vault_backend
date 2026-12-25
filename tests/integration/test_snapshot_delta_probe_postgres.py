@@ -24,7 +24,7 @@ async def _rows(mail, sid, rows):
                 content_size=size, content_hash=digest))
 
 
-async def _delta(mail, sid, count, size, job):
+async def _delta(mail, sid, count, size, job, **how):
     seen = []
     def record(conn, cursor, statement, parameters, context, executemany):
         seen.append(statement)
@@ -34,7 +34,7 @@ async def _delta(mail, sid, count, size, job):
         async with mail.factory() as session:
             resource = (await mail.row(sid)).resource_id
             got = await _worker()._compute_snapshot_delta_from_prior(session, sid, resource, count, size,
-                                                                     current_job_id=job)
+                                                                     current_job_id=job, **how)
     finally:
         event.remove(engine, "before_cursor_execute", record)
     return got, [sql for sql in seen if "snapshot_items" in sql]
@@ -67,6 +67,20 @@ async def test_full_current_snapshot_keeps_the_anti_join_and_the_same_numbers(ma
     got, sql = await _delta(mail, current, 2_002, 20_110, job)
     assert got == (1, 10)
     assert len(sql) == 1 and "OFFSET 0)" not in sql[0]
+
+
+async def test_in_pieces_the_numbers_are_the_same(mail, monkeypatch):
+    """A large mailbox in parts: as one statement it was the longest stretch of the closing step without progress."""
+    from shared import mail_overlay
+    monkeypatch.setitem(mail_overlay._pieces.__kwdefaults__, "size", 100)
+    await _prior(mail)
+    current, job = await mail.snapshot()
+    await _rows(mail, current, [("EMAIL", f"message-{i}", 10, None) for i in range(2_000)]
+                + [("EMAIL_ATTACHMENT", f"message-{i}", 1, None) for i in range(50)]
+                + [("ONEDRIVE_FILE", "file-x", 100, "h1"), ("EMAIL", "new-a", 10, None), ("EMAIL", "zz", 10, None)])
+    got, sql = await _delta(mail, current, 2_003, 20_170, job, in_pieces=True)
+    assert got == (2, 70)
+    assert len([q for q in sql if "OFFSET 0)" in q]) >= 4
 
 
 async def test_unchanged_reuse_run_compares_nothing(mail):

@@ -231,3 +231,63 @@ def test_snapshot_browse_routes_reach_snapshot_service(path):
     response = tc.get(path + "?page=1")
     assert response.status_code == 200
     assert [str(r.url) for r in fake.sent] == [_gw.SERVICES["snapshot"] + path + "?page=1"]
+
+
+@pytest.mark.parametrize("secure", ["", "; Secure"])
+def test_the_shared_client_keeps_no_cookies(monkeypatch, secure):
+    """The gateway as it starts (its own client) before a service on plain http that sets session cookies."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    seen = []
+
+    class Service(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            seen.append((self.headers.get("Cookie"), self.headers.get("Authorization")))
+            self.send_response(200)
+            for name in ("access_token", "refresh_token") if "code" in body else ():
+                self.send_header("Set-Cookie", f"{name}={body['code']}; HttpOnly; Path=/; Max-Age=3600; SameSite=strict{secure}")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    async def nothing():
+        pass
+
+    service = ThreadingHTTPServer(("127.0.0.1", 0), Service)
+    threading.Thread(target=service.serve_forever, daemon=True).start()
+    monkeypatch.setattr(_gw, "startup_router", nothing)
+    monkeypatch.setattr(_gw, "shutdown_router", nothing)
+    monkeypatch.setitem(_gw.SERVICES, "auth", f"http://127.0.0.1:{service.server_port}")
+    browser = lambda: TestClient(_gw.app, base_url="https://testserver" if secure else "http://testserver")
+    try:
+        with browser() as ada:
+            bob, nobody = browser(), browser()
+            for person, name in ((ada, "ada"), (bob, "bob")):
+                person.post("/api/v1/auth/callback", json={"code": name})
+                assert dict(person.cookies) == {"access_token": name, "refresh_token": name}
+            seen.clear()
+            for person in (nobody, ada, bob, nobody):
+                person.post("/api/v1/auth/refresh")
+    finally:
+        service.shutdown()
+        service.server_close()
+    assert seen == [(None, None), ("access_token=ada; refresh_token=ada", "Bearer ada"),
+                    ("access_token=bob; refresh_token=bob", "Bearer bob"), (None, None)]
+
+
+def test_recovery_routes_match_browser_contract(recovery_contract):
+    from starlette.routing import Match
+
+    for signature in [*recovery_contract["routes"].values(), "GET /exports/{job_id}/download"]:
+        method, path = signature.split()
+        path = "/api/v1" + path.replace("{job_id}", recovery_contract["partial"]["jobId"])
+        scope = {"type": "http", "method": method, "path": path}
+        matches = [route for route in _gw.app.routes if route.matches(scope)[0] == Match.FULL]
+        assert len(matches) == 1, (signature, matches)
+        assert matches[0].path == "/api/v1" + signature.split()[1]

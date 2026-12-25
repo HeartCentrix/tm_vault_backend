@@ -45,6 +45,9 @@ class _Session:
         return False
 
     async def get(self, model, key):
+        if getattr(self, "retried", False):
+            return SimpleNamespace(status=_rw.JobStatus.RUNNING)
+        self.retried = True
         raise RuntimeError("db blip")
 
     async def rollback(self):
@@ -68,8 +71,11 @@ def _worker(monkeypatch, commit_fails):
 
 async def test_unpersisted_failure_raises_requeue_signal(monkeypatch):
     w = _worker(monkeypatch, commit_fails=True)
+    from unittest.mock import AsyncMock
+    w.log_audit_event = AsyncMock()
     with pytest.raises(_rw.TerminalStatePersistFailed):
         await w.process_restore_message({"jobId": str(uuid.uuid4())})
+    w.log_audit_event.assert_not_awaited()
 
 
 async def test_persisted_failure_keeps_original_error(monkeypatch):

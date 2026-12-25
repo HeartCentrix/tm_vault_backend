@@ -149,6 +149,9 @@ class _Worker:
         # Parent ordering is exercised with real PostgreSQL separately.
         return True
 
+    async def _mailbox_parts_are_done(self, snapshot_id):
+        return False    # no mailbox: nothing to carry before the status
+
 
 class _Dead(Exception):
     """Stands in for the connection drop that exhausts a retry ladder."""
@@ -264,6 +267,22 @@ def test_terminal_write_is_fenced_on_owner_and_token(monkeypatch, capsys):
     assert binds["st"] == "COMPLETED" and binds["nf"] == 3 and binds["nb"] == 9
     assert not _probes(session), "a matched write needs no probe"
     assert "[LEASE]" not in capsys.readouterr().out
+
+
+def test_what_a_part_leaves_for_the_closing_step_is_fenced_too(monkeypatch):
+    """A worker that was away must not overwrite what its successor noted: which folders were read, what was deleted."""
+    pid = uuid.uuid4()
+    session = _Session()
+    monkeypatch.setattr(_bw, "async_session_factory", _Factory(session))
+
+    async def body():
+        _bind(pid, uuid.uuid4())
+        await _bw.BackupWorker._record_shard_carry_inputs(
+            _Worker(), pid, excluded_paths=["/Inbox"], tombstoned_ids=[], resumed_any=True)
+
+    _run(body())
+    (sql, binds), = _partition_updates(session)
+    assert _FENCE_OWNER in sql and _FENCE_TOKEN in sql and binds["__lease_token"] == 7
 
 
 def test_fenced_out_terminal_write_is_stolen_and_skips_finalize(monkeypatch, capsys):

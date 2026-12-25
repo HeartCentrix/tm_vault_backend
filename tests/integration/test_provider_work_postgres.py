@@ -330,6 +330,24 @@ async def test_provider_summary_is_content_free_and_scoped_to_requested_jobs(sto
     assert str(unrelated.job_id) not in str(summaries)
     assert summaries[str(pending.job_id)]['pending_leaves'] == 1
 
+@pytest.mark.parametrize('same_run, state, failed_units', [(True, 'COMPLETE', 0), (False, 'INCOMPLETE', 1)])
+async def test_an_attempt_its_run_made_good_leaves_no_unfinished_work(store, same_run, state, failed_units):
+    """The screen turns a Done run with unfinished work into Partial. What another run backed up does not count."""
+    from shared.provider_observability import provider_work_summaries
+    broke, good = await finished(store, 'FAILED'), await finished(store)
+    async with store.factory.begin() as db:
+        first, second = [await db.get(models.Snapshot, r.snapshot_id) for r in (broke, good)]
+        first.status, second.resource_id = models.SnapshotStatus.FAILED, first.resource_id
+        second.created_at = first.created_at + timedelta(minutes=5)
+        run = str(uuid4())
+        for receipt, batch in ((broke, run), (good, run if same_run else str(uuid4()))):
+            job = await db.get(models.Job, receipt.job_id)
+            job.spec = {**(job.spec or {}), 'batch_id': batch}
+    async with store.factory() as db:
+        summary = (await provider_work_summaries(db, job_ids=[broke.job_id, good.job_id]))[str(broke.job_id)]
+    assert (summary['state'], summary['failed_units']) == (state, failed_units)
+
+
 async def test_continuous_high_weight_arrivals_cannot_starve_backlogged_custom_work(store):
     low = await enqueue(store, weight=1)
     served = []

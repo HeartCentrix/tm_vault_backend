@@ -22,7 +22,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import select
 
 from shared.chat_catalogue import ChatCatalogueIntegrityError
-from shared.chat_capture_storage import open_chat_blob_store
+from shared.chat_capture_storage import open_chat_blob_store, suspect_content
 from shared.chat_catalogue_gc import catalogue_read_pin
 from shared.chat_catalogue_identity import (
     CapturedChatItem, ChatCaptureScope, ChatContentDescriptor, InventoryDigest, _json, _payload,
@@ -263,13 +263,17 @@ async def replicate_catalogue_snapshot(*, session_factory, snapshot_id, tenant_i
                             store.kind not in {"azure_blob", "seaweedfs"} or store.kind != expected_kind):
                             raise ChatCatalogueIntegrityError("captured source backend routing differs")
                         await _source_encryption(store, data["container"], encryption)
-                        if await store.get_properties(data["container"], data["path"]) is None:
-                            raise ChatCatalogueIntegrityError("captured source replica object is missing")
                         spool = Path(directory) / "object.bin"
-                        with spool.open("wb") as blob:
-                            async for chunk in _checked_stream(store.download_stream(data["container"], data["path"],
-                                chunk_size=CHUNK_BYTES), size=data["size"], sha256=data["sha256"], lease=lease):
-                                blob.write(chunk)
+                        try:
+                            if await store.get_properties(data["container"], data["path"]) is None:
+                                raise ChatCatalogueIntegrityError("captured source replica object is missing")
+                            with spool.open("wb") as blob:
+                                async for chunk in _checked_stream(store.download_stream(data["container"], data["path"],
+                                    chunk_size=CHUNK_BYTES), size=data["size"], sha256=data["sha256"], lease=lease):
+                                    blob.write(chunk)
+                        except Exception:
+                            await suspect_content(session_factory, data["id"])
+                            raise
                         path = prefix + "/objects/" + data["id"]
                         await target.upload_from_file(target_container, path, str(spool), data["size"], overwrite=False)
                         lease.assert_valid()

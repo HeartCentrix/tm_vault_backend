@@ -7,7 +7,19 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional
 
 
-POWER_BI_INCREMENTAL_STRATEGY_VERSION = 1
+POWER_BI_INCREMENTAL_STRATEGY_VERSION = 2
+
+
+def fabric_definition(value):
+    """Older backups saved the getDefinition envelope instead of its contents."""
+    if isinstance(value, dict) and "definition" in value:
+        value = value["definition"]
+    parts = value.get("parts") if isinstance(value, dict) else None
+    if not isinstance(parts, list) or not parts:
+        raise ValueError("Fabric definition has no parts")
+    if any(not isinstance(part, dict) or not part.get("path") or not part.get("payload") for part in parts):
+        raise ValueError("Incomplete Fabric definition part")
+    return value
 
 
 @dataclass(frozen=True)

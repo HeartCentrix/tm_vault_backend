@@ -69,7 +69,8 @@ async def test_hierarchy_failures_and_placeholders_preserve_counts(monkeypatch):
         None, SimpleNamespace(external_id="target-user"), items, SimpleNamespace(),
     )
     assert result["restored_count"] == 4
-    assert result["failed_count"] == 6
+    # Six create/dependency failures, one placeholder, one orphan body and two orphan resources.
+    assert result["failed_count"] == 10
     assert result["restore_type"] == "ONENOTE"
     actions = result["manual_actions"]
     assert actions == sorted(set(actions))

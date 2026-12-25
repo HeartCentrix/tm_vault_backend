@@ -29,6 +29,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from sqlalchemy import select, or_, delete as _sa_delete
 
 from shared.models import Snapshot, SnapshotItem
+from shared.json_projection import readable_json
 from shared import archive_enrich as ae
 from shared import archive_graph
 from shared.archive_export import (
@@ -82,7 +83,7 @@ def delete_archive_attachments_stmt(snapshot_id, parent_external_id):
     return _sa_delete(SnapshotItem).where(
         SnapshotItem.snapshot_id == snapshot_id,
         SnapshotItem.item_type == ARCHIVE_ATTACHMENT_TYPE,
-        SnapshotItem.extra_data["parent_item_id"].as_string() == str(parent_external_id),
+        readable_json(SnapshotItem.extra_data)["parent_item_id"].as_string() == str(parent_external_id),
     )
 
 
@@ -119,7 +120,7 @@ def find_pending_archive_resource_ids_stmt(limit: int = 50):
     correct (``cast(-> , str)`` would compare against '"enriched"' and never
     match). ponytail: filters on ``metadata->>'enrich_status'`` with no index —
     fine at demo scale; add a partial expression index if the sweep gets hot."""
-    enrich_status = SnapshotItem.extra_data["enrich_status"].as_string()
+    enrich_status = readable_json(SnapshotItem.extra_data)["enrich_status"].as_string()
     return (
         select(Snapshot.resource_id)
         .join(SnapshotItem, SnapshotItem.snapshot_id == Snapshot.id)

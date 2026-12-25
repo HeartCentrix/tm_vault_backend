@@ -218,3 +218,36 @@ async def test_a_file_recorded_missing_whose_onedrive_is_locked_now_says_so_at_o
     unlock(microsoft)
     _, result = await cycle()
     assert result["outcome"] == "complete" and cycle.files[GUID] == (b"bytes", None, None)
+
+
+@pytest.mark.parametrize("known", ["first seen now", "recorded by an older build"])
+async def test_a_copied_loop_component_is_noted_with_its_container_and_stored_after_the_grant(store, cycle, microsoft, monkeypatch, known):
+    """"Copy component" gives /:fl:/g/contentstorage/<container>/<token>. The older build never asked for the container: open for
+    48 hours, then a refusal without a cause, and no run asked whether the container had opened."""
+    from shared import chat_capture_graph
+    copied = f"{LOOPS.replace('/contentstorage', '/:fl:/g/contentstorage')}/IQDtoken"
+    noted = {"copied": (None, {"reason": "loop_component", "http_status": 403, "code": "accessDenied", "site": LOOPS}, None)}
+    cycle.source.messages["links"][1]["attachments"] = [{"id": "copied", "contentType": "reference", "contentUrl": copied, "name": "Plan.loop"}]
+    microsoft.answers["driveItem", copied] = _links.NO_SUCH_FILE
+    if known != "first seen now":
+        with monkeypatch.context() as older:
+            older.setattr(chat_capture_graph, "sharing_site", lambda parsed: None)
+            for _ in range(3):
+                assert (await cycle())[1]["outcome"] == "partial"
+            async with store.factory.begin() as session:
+                await session.execute(text("UPDATE chat_capture_attempts SET created_at = created_at - interval '49 hours'"))
+            assert (await cycle())[1]["outcome"] == "complete" and cycle.files["copied"][1]["reason"] == "repeated_refusal"
+        _, result = await cycle()   # the upgrade itself asks for nothing
+        assert result["outcome"] == "complete" and microsoft.asked == [] and cycle.files["copied"][1]["reason"] == "repeated_refusal"
+        monkeypatch.setenv("CHAT_INCREMENTAL_RECONCILE_HOURS", "0")   # its weekly check
+    _, result = await cycle()
+    assert result["outcome"] == "complete" and cycle.files == noted, result["failure_reason"]
+    monkeypatch.delenv("CHAT_INCREMENTAL_RECONCILE_HOURS", raising=False)
+    _, result = await cycle()
+    assert result["outcome"] == "complete" and microsoft.asked == [("site at", "/contentstorage/CSP_1")] and cycle.files == noted
+    microsoft.answers["site at", "/contentstorage/CSP_1"] = {"id": "csp"}
+    microsoft.answers["driveItem", copied] = microsoft.answers["graph", "/drives/d/items/loop"] = {
+        "id": "loop", "name": "Plan.loop", "file": {}, "eTag": "v1", "size": 5, "parentReference": {"driveId": "d"},
+        "@microsoft.graph.downloadUrl": f"https://{_links.MY}/download"}
+    _, result = await cycle()
+    assert result["outcome"] == "complete" and cycle.files == {"copied": (b"bytes", None, None)}, result["failure_reason"]

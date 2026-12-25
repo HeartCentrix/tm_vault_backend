@@ -51,3 +51,40 @@ def test_linked_row_without_tenant_refuses_instead_of_guessing_a_shard():
     store = _store(["b0", "b1"])
     with pytest.raises(ChatStorageCaptureError):
         open_chat_blob_store(Router(store), store.backend_id, source_resource_id=uuid4())
+
+
+class Azure:
+    """Azure's own get_properties answers None to any error."""
+    backend_id = "azure"
+
+    def __init__(self, head):
+        self.head = head
+
+    async def get_properties(self, container, path):
+        return None
+
+    def _default_shard(self):
+        return self
+
+    async def head_blob(self, container, path):
+        if isinstance(self.head, Exception):
+            raise self.head
+        return self.head
+
+    async def download_stream(self, container, path):
+        yield b"abc"
+
+
+async def test_only_the_storages_own_answer_proves_stored_bytes_lost():
+    import hashlib
+    from types import SimpleNamespace
+    from shared.chat_capture_storage import _is_intact, _is_stored
+    obj = SimpleNamespace(backend_id="azure", tenant_id=uuid4(), source_resource_id=None, container="c", path="p", size=3,
+                          sha256=hashlib.sha256(b"abc").hexdigest())
+    assert await _is_stored(Router(Azure(None)), obj) is False
+    there = Router(Azure({"size": 3}))
+    assert await _is_stored(there, obj) is True and await _is_intact(there, obj) is True
+    obj.sha256 = "0" * 64
+    assert await _is_intact(there, obj) is False
+    with pytest.raises(OSError):   # throttled, unreachable: nothing is known
+        await _is_stored(Router(Azure(OSError("503"))), obj)

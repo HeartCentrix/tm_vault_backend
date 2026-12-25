@@ -10,9 +10,10 @@ and consume disk indefinitely.
 ``cleanup_cancelled_snapshots`` deletes the bytes + DB rows in one
 pass:
 
-  1. Find every snapshot for the job whose status is IN_PROGRESS or
-     COMPLETED (the worker may have flushed a few entries before the
-     cancel signal landed).
+  1. Find every snapshot for the job whose status is IN_PROGRESS. One
+     that is COMPLETED or PARTIAL is a backup and stays: later backups
+     start where it ended. The cursors of the others are given back
+     (``shared.cursor_rewind``) before their rows go.
   2. Stream-delete every snapshot_item's blob via the storage abstraction
      (works for Azure Blob and SeaweedFS uniformly), skipping any blob
      another snapshot still references — see "Reference safety" below.
@@ -135,6 +136,7 @@ from typing import (
 from uuid import UUID
 
 from shared.copy_workflow import copy_blob_pinned_sql, copy_source_pinned_sql
+from shared.cursor_rewind import forget_chat_cursors, give_cursors_back
 
 from sqlalchemy import any_, bindparam, delete as sa_delete, select, text, update as sa_update
 from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
@@ -650,10 +652,9 @@ async def hold_protected_reuse_roots(
         downgrade those, and they are not in Population B anyway.
       * ``extra_data.cancelled_at`` is MOVED to
         ``reuse_protected_cancelled_at`` (not dropped), which takes it
-        out of Populations A/C while keeping the cancel history. Both
-        job-service branches that stamp ``cancelled_at`` are also
-        status-filtered on IN_PROGRESS / COMPLETED+no-marker, so after
-        this flip neither re-stamps it.
+        out of Populations A/C while keeping the cancel history.
+        job-service stamps ``cancelled_at`` on IN_PROGRESS rows only, so
+        after this flip it does not re-stamp it.
       * ``item_count`` / ``bytes_total`` / ``snapshot_items`` are NOT
         touched. They ARE the live descendant's inventory
         (``shared.snapshot_reuse.resolve_snapshot_items_target``, which
@@ -1612,10 +1613,7 @@ async def cleanup_cancelled_snapshots(
             select(Snapshot.id)
             .where(Snapshot.job_id == job_id)
             .where(text(copy_source_pinned_sql("snapshots.id")))
-            .where(Snapshot.status.in_([
-                SnapshotStatus.IN_PROGRESS,
-                SnapshotStatus.COMPLETED,
-            ]))
+            .where(Snapshot.status.in_([SnapshotStatus.IN_PROGRESS]))
         )
         snapshot_ids: List[UUID] = list(
             (await session.execute(stmt)).scalars().all()
@@ -1698,10 +1696,10 @@ async def cleanup_cancelled_snapshots(
 
     # Serialize source admission with teardown before deleting any bytes.
     copy_guard = copy_source_pinned_sql("snapshots.id")
-    if copy_guard != "TRUE":
-        eligible = [sid for sid in snapshot_ids if sid not in protected_roots]
-        if eligible:
-            async with session_factory() as session:
+    eligible = [sid for sid in snapshot_ids if sid not in protected_roots]
+    if eligible:
+        async with session_factory() as session:
+            if copy_guard != "TRUE":
                 claimed = (await session.execute(text(f"""
                     UPDATE snapshots
                        SET status = 'PENDING_DELETION',
@@ -1712,8 +1710,11 @@ async def cleanup_cancelled_snapshots(
                        AND {copy_guard}
                     RETURNING id
                 """), {"ids": [str(sid) for sid in eligible]})).all()
-                await session.commit()
-            snapshot_ids = list(protected_roots) + [row[0] for row in claimed]
+                eligible = [row[0] for row in claimed]
+            await give_cursors_back(session, eligible)
+            await forget_chat_cursors(session, eligible)
+            await session.commit()
+        snapshot_ids = list(protected_roots) + eligible
         if not snapshot_ids:
             return stats
 

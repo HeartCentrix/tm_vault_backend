@@ -21,6 +21,7 @@ _bw = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = _bw
 _spec.loader.exec_module(_bw)
 _TREE = ast.parse(_PATH.read_text())
+from shared.mail_turn_resume import drop_mail_rows  # noqa: E402
 
 
 def _message(mid, subject=None):
@@ -86,10 +87,10 @@ async def _run(graph, *, saved=None, fail_persist=False, fail_cleanup=False, fai
         return len(messages), len(messages) * 100
 
     resource_row = SimpleNamespace(extra_data={})
-    recorded = []
+    recorded, with_deletions = [], []
 
-    async def record(session, snapshot_id, fid, *, token, rows, fresh):
-        recorded.append((fid, token, rows, fresh))
+    async def record(session, snapshot_id, fid, *, token, rows, fresh, deletions=False):
+        (with_deletions if deletions else recorded).append((fid, token, rows, fresh))
 
     pages_recorded = []
 
@@ -131,7 +132,8 @@ async def _run(graph, *, saved=None, fail_persist=False, fail_cleanup=False, fai
         "user_label_mail": "user", "_mail_folders_drained_ok": set(), "_running_as_mail_shard": shard,
         "_mail_folders_token_evicted": set(), "mail_tombstoned_ids": set(),
         "_mail_drained_earlier": earlier or {}, "_mail_resumed_paths": [],
-        "record_folder_drained": record, "test_recorded": recorded,
+        "record_folder_drained": record, "test_recorded": recorded, "test_with_deletions": with_deletions,
+        "_mail_later_turn": False, "drop_mail_rows": drop_mail_rows,
         "_mail_part_read": part_read or {}, "record_folder_page": record_page, "test_pages": pages_recorded,
         "settings": SimpleNamespace(MAIL_INTRA_FOLDER_SUBSHARD_ENABLED=True,
             MAIL_INTRA_FOLDER_MIN_BYTES=128, MAIL_INTRA_FOLDER_INCREMENTAL_JUMP_BYTES=128,
@@ -158,7 +160,7 @@ def test_full_subshards_reconcile_census_and_replay_changes():
     assert env["mail_tombstoned_ids"] == {"deleted", "doomed"}
     assert env["mail_new_tokens"] == {"folder": "final"}
     assert env["_mail_folders_drained_ok"] == {"folder"}
-    assert checkpoints[0][-1] == "final"
+    assert not checkpoints and [r[1] for r in env["test_with_deletions"]] == ["final"]
     assert writes.count("bucket") == 2, "persist once for the buckets, once for the newer delta"
     assert "deleted" not in writes
     assert "deleted" not in graph.gets and "doomed" not in graph.gets
@@ -180,7 +182,7 @@ def test_failed_subshard_never_advances_cursor_or_fingerprint(failure):
     graph = Graph(fail_bucket=failure == "bucket", fail_get=failure == "get")
     _, env, checkpoints, _ = asyncio.run(_run(graph, fail_persist=failure == "persist"))
     assert not env["mail_new_tokens"]
-    assert not checkpoints
+    assert not checkpoints and not env["test_recorded"] and not env["test_with_deletions"]
     assert not env["_mail_folders_drained_ok"]
     assert not any(url == "baseline" for url, _, _ in graph.calls)
 
@@ -191,7 +193,7 @@ def test_incremental_large_folder_resumes_saved_delta():
     assert [url for url, _, _ in graph.calls] == ["saved"]
     assert [r[2] for r in rows] == ["historical", "bucket"]
     assert env["mail_tombstoned_ids"] == {"deleted", "doomed"}
-    assert checkpoints[0][-1] == "final"
+    assert not checkpoints and [r[1] for r in env["test_with_deletions"]] == ["final"]
 
 
 def test_expired_cursor_reboots_once_with_complete_subshards():
@@ -200,7 +202,7 @@ def test_expired_cursor_reboots_once_with_complete_subshards():
     assert env["_mail_folders_token_evicted"] == {"folder"}
     assert [url for url, _, _ in graph.calls].count("saved") == 1
     assert {r[2] for r in rows} == {"bucket", "draft", "historical"}
-    assert checkpoints[0][-1] == "final"
+    assert not checkpoints and [r[1] for r in env["test_with_deletions"]] == ["final"]
 
 
 @pytest.mark.parametrize("failure", ["cleanup", "replay"])
@@ -208,7 +210,7 @@ def test_failed_final_replay_or_tombstone_cleanup_keeps_old_cursor(failure):
     _, env, checkpoints, _ = asyncio.run(_run(
         Graph(), fail_cleanup=failure == "cleanup", fail_replay=failure == "replay",
     ))
-    assert not checkpoints
+    assert not checkpoints and not env["test_recorded"] and not env["test_with_deletions"]
     assert not env["mail_new_tokens"]
     assert not env["_mail_folders_drained_ok"]
 
@@ -272,9 +274,9 @@ def test_replay_replaces_only_current_email_rows_in_same_transaction():
 @pytest.mark.parametrize("shard,copy_capture,checkpointed", [
     (False, False, False),  # COPY_WORK_ENABLED=false whole-resource run: final gate only
     (False, True, True),    # copy capture: the checkpoint is staged on the snapshot
-    (True, False, True),    # shard: a failed shard's payload folders are rewound
+    (True, False, False),   # shard: a second turn could not see the deletions this one saw
 ])
-def test_mid_drain_cursor_checkpoint_only_where_a_dead_run_is_rewound(shard, copy_capture, checkpointed):
+def test_mid_drain_cursor_checkpoint_only_with_copy_work(shard, copy_capture, checkpointed):
     """Copy work off: a whole-resource run wrote each drained folder's deltaLink straight into
     mail_folder_delta mid-drain. If it then dies it is FAILED (stale sweep) or never-a-prior
     (provider budget), so the next run carries from the older prior but resumes from the moved
@@ -312,15 +314,17 @@ def test_clean_drain_is_recorded_for_the_next_turn():
 def test_drain_that_saw_deletions_is_read_again_next_turn():
     _, env, _, _ = asyncio.run(_run(Graph()))
     assert env["mail_tombstoned_ids"] and env["test_recorded"] == []
+    assert env["test_with_deletions"] == [("folder", "final", 3, True)]   # its cursor, for the turn that closes the run
 
 
-def test_copy_protocol_keeps_its_own_checkpoints():
+def test_copy_protocol_keeps_its_own_checkpoints_and_the_record():
     token = _bw._COPY_CAPTURE_LEAF.set({"snapshot_id": "s", "partition_id": None, "resource_id": "r"})
     try:
-        _, env, _, _ = asyncio.run(_run(Graph(), small=True))
+        _, env, checkpoints, _ = asyncio.run(_run(Graph(), small=True))
     finally:
         _bw._COPY_CAPTURE_LEAF.reset(token)
-    assert env["test_recorded"] == []
+    assert len(checkpoints) == 1
+    assert env["test_recorded"] == [("folder", "baseline", 4, True)]
 
 
 # ── A pause inside a folder resumes from the next page, not the folder's first ──────────────────

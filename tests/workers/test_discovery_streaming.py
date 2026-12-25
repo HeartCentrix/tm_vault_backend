@@ -118,7 +118,7 @@ async def test_stage_rows_empty_returns_zero():
 async def test_discover_and_stage_scopes_frees_memory():
     """_discover_and_stage_scopes streams scopes into staging without holding
     the full resource list in memory.  Asserts that fetched_count, staged total,
-    successful resource types, and attempted_scope_count are all correct for a
+    successful resource types, and number of answered scopes are all correct for a
     ['users', 'groups'] run.
 
     The function now opens per-scope sessions via async_session_factory() so we
@@ -167,13 +167,13 @@ async def test_discover_and_stage_scopes_frees_memory():
     run_id = uuid.uuid4()
     tenant_id = uuid.uuid4()
 
-    fetched, successful_types, attempted = await mod._discover_and_stage_scopes(
+    fetched, successful_types, answered, _ = await mod._discover_and_stage_scopes(
         FakeGraph(), ["users", "groups"], run_id, tenant_id
     )
 
     assert fetched == 4, f"Expected 4 fetched, got {fetched}"
     assert staged_total == 4, f"Expected 4 staged, got {staged_total}"
-    assert attempted == 2, f"Expected 2 attempted scopes, got {attempted}"
+    assert answered == 2, f"Expected 2 answered scopes, got {answered}"
 
     # ENTRA_USER must be in successful types (users scope succeeded)
     assert mod.ResourceType.ENTRA_USER in successful_types, (
@@ -187,7 +187,7 @@ async def test_discover_and_stage_scopes_frees_memory():
 @pytest.mark.asyncio
 async def test_all_scopes_failed_returns_no_successful_types():
     """When every scope method raises, _discover_and_stage_scopes should return
-    an empty successful_types set and an attempted_scope_count > 0.
+    an empty successful_types set and 0 answered scopes: the run ends FAILED.
     """
     mod = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(mod)
@@ -212,13 +212,13 @@ async def test_all_scopes_failed_returns_no_successful_types():
     run_id = uuid.uuid4()
     tenant_id = uuid.uuid4()
 
-    fetched, successful_types, attempted = await mod._discover_and_stage_scopes(
+    fetched, successful_types, answered, _ = await mod._discover_and_stage_scopes(
         FakeGraphAllFailing(), ["users", "groups"], run_id, tenant_id
     )
 
     assert fetched == 0, f"Expected 0 fetched, got {fetched}"
     assert not successful_types, f"Expected empty successful_types, got {successful_types}"
-    assert attempted == 2, f"Expected 2 attempted scopes, got {attempted}"
+    assert answered == 0, f"Expected no answered scope, got {answered}"
 
 
 @pytest.mark.asyncio
@@ -305,15 +305,15 @@ async def test_no_scope_streams_all_canonical_scopes():
     tenant_id = uuid.uuid4()
 
     # Call with None (no scope) — must fan out to all 6 canonical full-discovery scopes
-    fetched, successful_types, attempted = await mod._discover_and_stage_scopes(
+    fetched, successful_types, answered, _ = await mod._discover_and_stage_scopes(
         FakeGraph(), None, run_id, tenant_id
     )
 
     # discover_all() must NOT have been called
     assert not discover_all_called, "discover_all() was called but should not be"
 
-    # All 6 scopes should have been attempted
-    assert attempted == 6, f"Expected 6 attempted scopes, got {attempted}"
+    # All 6 scopes should have been answered
+    assert answered == 6, f"Expected 6 answered scopes, got {answered}"
 
     # Resources were staged in multiple batches (one per scope)
     assert len(staged_batches) == 6, f"Expected 6 staged batches, got {staged_batches}"

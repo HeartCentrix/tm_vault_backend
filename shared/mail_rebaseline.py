@@ -10,8 +10,10 @@ a night in a quiet-hours window for at most ``MAIL_REBASELINE_PER_NIGHT`` mailbo
   * MAILBOX / SHARED_MAILBOX / ROOM_MAILBOX (tier-1): the run is dispatched with forceFullBackup, which
     ignores and evicts the saved cursors.
 
+First come the mailboxes that lost mail to a failed run, stamped or not (_LOST_MAIL): one full listing brings it back.
+
 Only mailboxes the scheduler would back up anyway are picked (active resource on an enabled SLA policy
-that covers its type, active tenant, licensed). Idempotent and rate limited: a mailbox is picked again
+that covers its type, active tenant, licensed). Idempotent and rate limited: a legacy mailbox is picked again
 only if its newest restore point is still unstamped ``MAIL_REBASELINE_RETRY_DAYS`` (default 7) after the
 last attempt, and at most ``MAIL_REBASELINE_MAX_ATTEMPTS`` (default 2) times. Older points stay on the
 union; nothing is deleted. Graph cost of one re-baseline is about one initial backup of that mailbox.
@@ -24,29 +26,61 @@ from sqlalchemy import select, text
 
 MAIL_TYPES = ("USER_MAIL", "MAILBOX", "SHARED_MAILBOX", "ROOM_MAILBOX")
 
+# Builds up to 2026-12-24 moved the folder cursors before they fetched the attachments. A run that failed there is in no
+# restore point, and the runs after it asked from its cursors on: COMPLETED, without what it had read. Such a run had
+# carried its mailbox over (the cursors moved next), or a cursor still has a date from while it was open. It counts until
+# the mailbox is queued here or a run lists it from the start. A run whose cursors were found in order has the mark, and
+# a mailbox in parts gives its cursors back when it is closed. But those builds called one in parts COMPLETED before its
+# unchanged mail was in. Cut off there, no later run copies from it, though its cursors moved. A run more than five hours
+# later gives them back (_reconcile_stale_mail_carry_state). It looks back a week: past that, what it had read is only in it.
+_LOST_MAIL = """EXISTS (
+    SELECT 1 FROM snapshots f WHERE f.resource_id = r.id AND f.status = 'FAILED'
+       AND to_char(f.created_at, 'YYYY-MM-DD"T"HH24:MI:SS') > COALESCE(r.metadata::jsonb->>'mail_rebaseline_at', '')
+       AND NOT (COALESCE(f.extra_data::jsonb, '{}'::jsonb) ? 'mail_cursors_checked')
+       AND NOT EXISTS (SELECT 1 FROM snapshot_partitions p WHERE p.snapshot_id = f.id)
+       AND EXISTS (SELECT 1 FROM snapshots u WHERE u.resource_id = r.id AND u.created_at > f.created_at
+            AND u.status IN ('COMPLETED', 'PARTIAL') AND COALESCE(u.extra_data->>'skipped_concurrent', '') <> 'true')
+       AND NOT EXISTS (SELECT 1 FROM snapshots u WHERE u.resource_id = r.id AND u.created_at > f.created_at
+            AND u.status IN ('COMPLETED', 'PARTIAL') AND u.extra_data->'mail_bootstrap_origin'->>'cursor_free' = 'true')
+       AND ((r.type::text = 'USER_MAIL' AND (f.overlay_base_id IS NOT NULL OR f.inventory_stamp IS NOT NULL))
+            OR EXISTS (SELECT 1 FROM mail_folder_delta d WHERE d.resource_id = r.id
+                       AND d.updated_at BETWEEN f.created_at AND f.completed_at)))
+  OR EXISTS (
+    SELECT 1 FROM snapshots f WHERE f.resource_id = r.id AND r.type::text = 'USER_MAIL' AND f.status IN ('COMPLETED', 'PARTIAL')
+       AND f.extra_data->>'mail_carry_forward_pending' = 'true' AND COALESCE(f.extra_data->>'mail_carry_forward_failed', '') <> 'true'
+       AND to_char(f.created_at, 'YYYY-MM-DD"T"HH24:MI:SS') > COALESCE(r.metadata::jsonb->>'mail_rebaseline_at', '')
+       AND COALESCE(f.completed_at, f.created_at) < NOW() - INTERVAL '7 days'
+       AND EXISTS (SELECT 1 FROM snapshot_partitions p WHERE p.snapshot_id = f.id)
+       AND EXISTS (SELECT 1 FROM snapshots u WHERE u.resource_id = r.id AND u.created_at > f.created_at
+            AND u.status IN ('COMPLETED', 'PARTIAL') AND COALESCE(u.extra_data->>'skipped_concurrent', '') <> 'true')
+       AND NOT EXISTS (SELECT 1 FROM snapshots u WHERE u.resource_id = r.id AND u.created_at > f.created_at
+            AND u.status IN ('COMPLETED', 'PARTIAL') AND u.extra_data->'mail_bootstrap_origin'->>'cursor_free' = 'true'))"""
+
 # Mailboxes the scheduler would back up anyway (active resource on an enabled SLA policy, active tenant,
-# licensed) with saved cursors (they carry, so they never re-enumerate on their own) whose newest restore
-# point is unstamped, no run in flight, no eviction already parked, fewer than :max_attempts tries, and
-# not tried within the retry window. The policy's per-type flag is checked in Python (sla_workloads).
-_CANDIDATES = """
+# licensed) with saved cursors (they carry, so they never re-enumerate on their own), no run in flight and no
+# eviction already parked, that lost mail; or whose newest restore point is unstamped, with fewer than
+# :max_attempts tries and not tried within the retry window. The policy's per-type flag is checked in Python (sla_workloads).
+_CANDIDATES = f"""
 SELECT r.id, r.type::text AS type, r.sla_policy_id FROM resources r
+  CROSS JOIN LATERAL (SELECT {_LOST_MAIL} AS mail) lost
   JOIN sla_policies p ON p.id = r.sla_policy_id AND p.enabled
   JOIN tenants t ON t.id = r.tenant_id AND t.status::text = 'ACTIVE'
  WHERE r.type::text IN ('USER_MAIL', 'MAILBOX', 'SHARED_MAILBOX', 'ROOM_MAILBOX')
    AND r.status::text IN ('DISCOVERED', 'ACTIVE')
    AND COALESCE(r.metadata::jsonb->>'license_missing', 'false') <> 'true'
-   AND COALESCE((r.metadata::jsonb->>'mail_rebaseline_attempts')::int, 0) < :max_attempts
-   AND NOT (COALESCE(r.metadata::jsonb, '{}'::jsonb) ? 'mail_pending_evictions')
-   AND COALESCE(r.metadata::jsonb->>'mail_rebaseline_at', '') < to_char(
-         (now() AT TIME ZONE 'UTC') - make_interval(days => :retry_days), 'YYYY-MM-DD"T"HH24:MI:SS')
+   AND NOT (COALESCE(r.metadata::jsonb, '{{}}'::jsonb) ? 'mail_pending_evictions')
    AND (EXISTS (SELECT 1 FROM mail_folder_delta d WHERE d.resource_id = r.id)
-        OR COALESCE(r.metadata::jsonb->'mail_delta_tokens_by_folder', '{}'::jsonb) <> '{}'::jsonb)
+        OR COALESCE(r.metadata::jsonb->'mail_delta_tokens_by_folder', '{{}}'::jsonb) <> '{{}}'::jsonb)
    AND NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.resource_id = r.id AND s.status = 'IN_PROGRESS')
-   AND (SELECT s.inventory_stamp FROM snapshots s
-         WHERE s.resource_id = r.id AND s.status IN ('COMPLETED', 'PARTIAL')
-         ORDER BY s.created_at DESC LIMIT 1) IS NULL
-   AND EXISTS (SELECT 1 FROM snapshots s WHERE s.resource_id = r.id AND s.status IN ('COMPLETED', 'PARTIAL'))
- ORDER BY r.id
+   AND (lost.mail OR (
+       COALESCE((r.metadata::jsonb->>'mail_rebaseline_attempts')::int, 0) < :max_attempts
+       AND COALESCE(r.metadata::jsonb->>'mail_rebaseline_at', '') < to_char(
+             (now() AT TIME ZONE 'UTC') - make_interval(days => :retry_days), 'YYYY-MM-DD"T"HH24:MI:SS')
+       AND (SELECT s.inventory_stamp FROM snapshots s
+             WHERE s.resource_id = r.id AND s.status IN ('COMPLETED', 'PARTIAL')
+             ORDER BY s.created_at DESC LIMIT 1) IS NULL
+       AND EXISTS (SELECT 1 FROM snapshots s WHERE s.resource_id = r.id AND s.status IN ('COMPLETED', 'PARTIAL'))))
+ ORDER BY lost.mail DESC, r.id
  LIMIT :n
 """
 

@@ -676,7 +676,7 @@ def test_legacy_mirror_is_reread_after_the_reconcile_hook():
 def test_claim_is_mail_only_and_timestamped():
     body = _finalizer_helper()
     i = body.index("mail_union_carry_claimed\\\": true")
-    claim = body[i - 400:i + 900]
+    claim = body[i - 400:i + 1500]
     assert "mail_union_carry_claimed_at" in claim
     assert "r.type::text = 'USER_MAIL'" in claim
 

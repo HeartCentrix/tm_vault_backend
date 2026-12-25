@@ -65,6 +65,9 @@ class _FakeSession:
     def add(self, obj):
         self.added.append(obj)
 
+    def expunge(self, row):
+        pass
+
     async def commit(self):
         self.commits += 1
 
@@ -103,7 +106,7 @@ async def test_emits_audit_and_deletes_when_permitted(monkeypatch):
     tid, pol, res, recent, old1, old2 = _scenario()
     sess = _FakeSession([pol], [res], [recent, old1, old2])
     recorded = {}
-    async def _fake_delete(session, ids, *, audit_events=None):
+    async def _fake_delete(session, ids, *, audit_events=None, policy_context=None):
         recorded["ids"] = set(ids)
         for sid in ids:
             session.add(audit_events[sid])

@@ -16,17 +16,22 @@ from shared.copy_workflow import (
 from shared.copy_observability import copy_work_summaries, copy_work_summary
 
 from sqlalchemy import select, func, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from shared.config import settings
+from shared.cursor_rewind import CURSORS_GIVEN_BACK, give_cursors_back
 from shared.auth_enforcement import require_principal  # Ops/Data Check 17: guard unguarded routes
 from shared.database import get_db, close_db, AsyncSession, engine
 from shared.models import Job, JobLog, JobType, JobStatus, Resource, Snapshot, SnapshotItem, SnapshotStatus, SlaPolicy, ResourceType, ResourceStatus, BackupBatch
 from shared.schemas import (
     JobResponse, JobListResponse, TriggerBackupRequest, TriggerBulkBackupRequest, TriggerDatasourceBackupRequest
 )
-from shared.message_bus import message_bus, create_backup_message, create_restore_message
+from shared.message_bus import message_bus, create_backup_message, create_restore_message, AZURE_RESTORE_QUEUE_BY_TYPE
+from shared.azure_recovery import audit_restore
+from shared.m365_recovery import audit_recovery, recovery_scope
+from shared.export_jobs import EXPORT_RESTORE_TYPES, export_dispatch
 from shared.batch_pending import classify_scope, BatchPendingState
-from shared.audit import emit_backup_triggered, internal_audit_headers
+from shared.audit import emit_backup_triggered, internal_audit_headers, principal_actor
 from shared.job_outcome import job_outcome
 from shared.security import get_current_user_from_token
 from shared.sla_workloads import filter_resource_map_by_policy_flags
@@ -201,6 +206,7 @@ async def _create_batch_backup_jobs(
     trigger_label: str = "MANUAL_BATCH",
     batch_id: Optional[str] = None,
     tier2: bool = False,
+    principal=None,
 ):
     if not resources_map:
         raise HTTPException(status_code=404, detail="No valid resources found")
@@ -321,15 +327,16 @@ async def _create_batch_backup_jobs(
             # function entry (Tier-2 children excluded — see comment there).
             await db.execute(text("""
                 INSERT INTO backup_batches
-                    (id, tenant_id, source, scope_user_ids, status, created_at)
+                    (id, tenant_id, source, actor_email, scope_user_ids, status, created_at)
                 VALUES
-                    (cast(:bid AS uuid), cast(:tid AS uuid), :src,
+                    (cast(:bid AS uuid), cast(:tid AS uuid), :src, :actor,
                      cast(:scope AS uuid[]), 'IN_PROGRESS', NOW())
                 ON CONFLICT (id) DO NOTHING
             """), {
                 "bid": batch_id,
                 "tid": str(tenant_for_batch),
                 "src": "manual_bulk",
+                "actor": principal_actor(principal)["actor_email"],
                 "scope": [str(x) for x in scope_ids],
             })
             await db.commit()
@@ -750,7 +757,7 @@ async def _create_batch_backup_jobs(
 
     for queued_job in job_objects:
         await emit_backup_triggered(
-            job=queued_job,
+            job=queued_job, **principal_actor(principal),
             tenant=None,  # BATCH rows carry tenant_id via the Job itself
             trigger_label=trigger_label,
             full_backup=full_backup or False,
@@ -779,10 +786,7 @@ async def lifespan(app: FastAPI):
     await startup_router()
     from shared.database import async_session_factory as _copy_factory
     await initialize_copy_guards(_copy_factory)
-    try:
-        await resume_requested_cancels()
-    except Exception as e:
-        print(f"[JOB] resuming requested cancels failed (non-fatal): {e}")
+    resume_cancels = asyncio.create_task(resume_cancels_forever())
     # At-rest encryption hook so blob downloads decrypt (no-op unless
     # BACKUP_ENCRYPTION_* env is configured).
     try:
@@ -795,6 +799,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        resume_cancels.cancel()
         await shutdown_router()
         await message_bus.disconnect()
         await close_db()
@@ -819,6 +824,7 @@ from export_authz import (  # noqa: E402
     authorize_restore_destinations,
     authorized_scope_stamp,
     ensure_job_access,
+    entitled_tenants,
     ensure_resource_access,
     spec_scope_ids,
 )
@@ -851,7 +857,7 @@ async def _job_rollup_bulk(db: AsyncSession, job_ids: List[UUID]) -> Dict[str, D
     a stuck-at-35% experience even when every child snapshot is done
     (observed Railway 2026-05-13 on job ad2868bd-…).
 
-    This helper aggregates COMPLETED/FAILED/IN_PROGRESS snapshots for
+    This helper aggregates COMPLETED/PARTIAL/FAILED/IN_PROGRESS snapshots for
     each job_id in one SQL round-trip (covered by the existing
     snapshots(job_id) index). Empty rollup is returned for job_ids
     with no child snapshots (QUEUED, or single-snapshot already
@@ -859,23 +865,26 @@ async def _job_rollup_bulk(db: AsyncSession, job_ids: List[UUID]) -> Dict[str, D
     """
     if not job_ids:
         return {}
-    rows = (await db.execute(text("""
+    from shared.batch_rollup import PARTIAL_REASON_SQL
+    rows = (await db.execute(text(f"""
         SELECT
             job_id,
+            {PARTIAL_REASON_SQL},
+            COUNT(*) FILTER (WHERE status='PARTIAL')       AS partial,
             COUNT(*)                                       AS total,
             COUNT(*) FILTER (WHERE status='COMPLETED')     AS done,
             COUNT(*) FILTER (WHERE status='FAILED')        AS failed,
             COUNT(*) FILTER (WHERE status='IN_PROGRESS')   AS inflight,
             COALESCE(SUM(item_count)  FILTER (WHERE status IN ('COMPLETED','PARTIAL','IN_PROGRESS')), 0) AS items,
             COALESCE(SUM(bytes_added) FILTER (WHERE status IN ('COMPLETED','PARTIAL')), 0) AS bytes
-        FROM snapshots
+        FROM snapshots s
         WHERE job_id = ANY(:jids)
         GROUP BY job_id
     """), {"jids": [str(j) for j in job_ids]})).fetchall()
     out: Dict[str, Dict] = {}
     for r in rows:
         total = int(r.total or 0)
-        terminal = int(r.done or 0) + int(r.failed or 0)
+        terminal = int(r.done or 0) + int(r.partial or 0) + int(r.failed or 0)
         progress = int(round(100.0 * terminal / total)) if total else 0
         out[str(r.job_id)] = {
             "progress": progress,
@@ -883,6 +892,8 @@ async def _job_rollup_bulk(db: AsyncSession, job_ids: List[UUID]) -> Dict[str, D
             "bytes": int(r.bytes or 0),
             "snapshots_total": total,
             "snapshots_completed": int(r.done or 0),
+            "partial_reason": r.partial_reason,
+            "snapshots_partial": int(r.partial or 0),
             "snapshots_failed": int(r.failed or 0),
             "snapshots_in_progress": int(r.inflight or 0),
         }
@@ -912,7 +923,11 @@ def _project_job_progress(job: "Job", roll: Optional[Dict]) -> int:
 
 
 def _build_job_response(job: "Job", roll: Optional[Dict], copy_work: Optional[Dict] = None) -> JobResponse:
+    from shared.export_jobs import export_availability
+    from shared.job_outcome import SHOW_RECORDED_REASON, backup_outcome
+    outcome = backup_outcome(job, roll) or job_outcome(job)
     return JobResponse(
+        **export_availability(job),
         id=str(job.id),
         type=job.type.value if hasattr(job.type, "value") else str(job.type),
         status=job.status.value if hasattr(job.status, "value") else str(job.status),
@@ -922,23 +937,26 @@ def _build_job_response(job: "Job", roll: Optional[Dict], copy_work: Optional[Di
         createdAt=job.created_at.isoformat() if job.created_at else "",
         updatedAt=job.updated_at.isoformat() if job.updated_at else "",
         completedAt=job.completed_at.isoformat() if job.completed_at else None,
-        errorMessage=job.error_message,
+        errorMessage=(outcome["summary"] if (outcome or {}).get("diagnostic")
+                      and not (SHOW_RECORDED_REASON and job.error_message) else job.error_message),
         waiting="download_slot" if getattr(job, "retry_reason", None) == "waiting_export_slot" else None,
         itemsProcessed=(roll or {}).get("items"),
         bytesProcessed=(roll or {}).get("bytes"),
         snapshotsTotal=(roll or {}).get("snapshots_total"),
         snapshotsCompleted=(roll or {}).get("snapshots_completed"),
+        snapshotsPartial=(roll or {}).get("snapshots_partial"),
         snapshotsFailed=(roll or {}).get("snapshots_failed"),
         snapshotsInProgress=(roll or {}).get("snapshots_in_progress"),
         copy_work=copy_work,
         unavailableAttachmentCount=(job.result or {}).get("unavailable_attachment_count", 0),
-        outcome=job_outcome(job),
+        outcome=outcome,
     )
 
 
 def _job_status_body(job) -> dict:
     """The restore/export status the UI polls: state, progress and the outcome (why PARTIAL)."""
-    return {"jobId": str(job.id), "status": job.status.value if hasattr(job.status, 'value') else str(job.status),
+    from shared.export_jobs import export_availability
+    return {**export_availability(job), "jobId": str(job.id), "status": job.status.value if hasattr(job.status, 'value') else str(job.status),
             "progress": job.progress_pct or 0, "outcome": job_outcome(job)}
 
 
@@ -1170,6 +1188,11 @@ async def _revert_snapshot_storage(db: AsyncSession, snapshot) -> dict:
 # A backup statement can hold its job/snapshot rows for up to ARCHIVE_STATEMENT_TIMEOUT_S (archive classify).
 # The cancel request waits this long for them, then answers 202 and finishes in the background.
 CANCEL_LOCK_WAIT_S = 5.0
+_ROWS_BUSY = ("55P03", "40P01")     # lock timeout, deadlock: this attempt cancelled nothing, a later one will
+RESUME_CANCELS_EVERY_S = 60.0
+_finishing: set = set()             # jobs this process is finishing the cancel of
+# So many of them at work at a time: the others wait without a connection, which the API needs too.
+_finishers = asyncio.Semaphore(max(1, (settings.DB_POOL_SIZE + settings.DB_MAX_OVERFLOW) // 10))
 
 
 def cancel_session_factory():
@@ -1182,24 +1205,45 @@ def _cancel_requested(job) -> bool:
 
 
 async def _finish_cancel(jid: UUID) -> None:
-    """Retry the full cancel until the rows are free. Each attempt waits at most CANCEL_LOCK_WAIT_S, so it
-    never holds the batch advisory lock for long (sibling cancels of the batch wait on it)."""
+    """Retry the full cancel until it is done: the user was told so. An attempt waits only a fifth of CANCEL_LOCK_WAIT_S for
+    a lock: sibling cancels wait for the batch's lock meanwhile, and other jobs for their turn (``_finishers``). A lock is
+    looked at again after CANCEL_LOCK_WAIT_S; after any other error the wait doubles, up to RESUME_CANCELS_EVERY_S."""
     from shared.db_retry import first_db_sqlstate
+    if jid in _finishing:
+        return
+    _finishing.add(jid)
+    wait = 0.0
+    try:
+        while True:
+            try:
+                async with _finishers, cancel_session_factory()() as db:
+                    await _cancel_job(str(jid), db, lock_wait_s=CANCEL_LOCK_WAIT_S / 5)
+                    await db.commit()
+                return
+            except HTTPException:       # the job is gone
+                return
+            except Exception as exc:
+                if first_db_sqlstate(exc) in _ROWS_BUSY:
+                    wait = CANCEL_LOCK_WAIT_S
+                else:
+                    wait = min(2 * wait, RESUME_CANCELS_EVERY_S) or CANCEL_LOCK_WAIT_S
+                    print(f"[JOB_SERVICE] cancel finish job={jid} failed, trying again in {wait:.0f} s: {type(exc).__name__}: {exc}", flush=True)
+            await asyncio.sleep(wait)
+    finally:
+        _finishing.discard(jid)
+
+
+async def resume_cancels_forever() -> None:
     while True:
         try:
-            async with cancel_session_factory()() as db:
-                await _cancel_job(str(jid), db, lock_wait_s=CANCEL_LOCK_WAIT_S)
-                await db.commit()
-            return
-        except Exception as exc:
-            if first_db_sqlstate(exc) != "55P03":
-                print(f"[JOB_SERVICE] cancel finish job={jid} failed: {type(exc).__name__}: {exc}", flush=True)
-                return
-        await asyncio.sleep(CANCEL_LOCK_WAIT_S)
+            await resume_requested_cancels()
+        except Exception as e:
+            print(f"[JOB] resuming requested cancels failed (non-fatal): {e}")
+        await asyncio.sleep(RESUME_CANCELS_EVERY_S)
 
 
 async def resume_requested_cancels() -> None:
-    """A cancel answered 202 whose finisher died with its process: finish it (startup)."""
+    """A cancel answered 202 whose finisher died with its process, this one or another replica: finish it."""
     async with cancel_session_factory()() as db:
         ids = (await db.scalars(select(Job.id).where(Job.status == JobStatus.CANCELLING,
                                                      Job.result["cancel_requested_at"].isnot(None)))).all()
@@ -1207,34 +1251,121 @@ async def resume_requested_cancels() -> None:
         asyncio.create_task(_finish_cancel(jid))
 
 
-@app.post("/api/v1/jobs/{job_id}/cancel", status_code=204, dependencies=[Depends(require_principal)])
-async def cancel_job(job_id: str, db: AsyncSession = Depends(get_db)):
+async def _cancel_export(db, job, user):
+    """Serialize cancellation against the worker's start and terminal updates."""
+    from sqlalchemy import update
+    from fastapi.responses import JSONResponse
+    from chat_export import KIND, cancel as cancel_chat
+
+    if job.type == JobType.EXPORT and (job.spec or {}).get("kind") == KIND:
+        result = await cancel_chat(str(job.id), user=user, sess=db)
+        if result["status"] == "CANCELLING":
+            return JSONResponse(result, status_code=202)
+        if result["status"] == "CANCELLED":
+            return None
+        raise HTTPException(409, detail="Export already finished")
+
+    await ensure_job_access(db, user, job)
+    active = (JobStatus.PENDING, JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.RETRYING, JobStatus.CANCELLING)
+    changed = await db.execute(update(Job).where(
+        Job.id == job.id, Job.type == job.type, Job.tenant_id == job.tenant_id,
+        Job.status.in_(active),
+    ).values(status=JobStatus.CANCELLED, retry_reason=None,
+             completed_at=datetime.now(timezone.utc).replace(tzinfo=None))
+      .execution_options(synchronize_session=False))
+    if not changed.rowcount:
+        if await db.scalar(select(Job.status).where(Job.id == job.id)) == JobStatus.CANCELLED:
+            return None
+        raise HTTPException(409, detail="Export already finished")
+    resource = await db.get(Resource, job.resource_id) if job.resource_id else None
+    scope = recovery_scope(job, resource, user)
+    await db.commit()
+    await audit_recovery(scope, "EXPORT_CANCELLED", "CANCELLED")
+
+
+async def _cancel_recovery(db, job, resource, user):
+    """Serialize cancellation with worker pickup and completion."""
+    await ensure_job_access(db, user, job)
+    job = await db.get(Job, job.id, with_for_update=True, populate_existing=True)
+    if job.status == JobStatus.CANCELLED:
+        return
+    if job.status not in (JobStatus.PENDING, JobStatus.QUEUED, JobStatus.RETRYING,
+                          JobStatus.RUNNING, JobStatus.CANCELLING):
+        raise HTTPException(409, "Recovery already finished")
+    active = job.status in (JobStatus.RUNNING, JobStatus.CANCELLING)
+    job.status = JobStatus.CANCELLED
+    job.completed_at = datetime.utcnow()
+    azure = getattr(resource, "type", None) in AZURE_RESTORE_QUEUE_BY_TYPE
+    if active:
+        state = "azure_provider_state" if azure else "m365_provider_state"
+        job.result = {**(job.result or {}), state: "unconfirmed"}
+    await db.commit()
+    if not azure:
+        return await audit_recovery(recovery_scope(job, resource, user), "RESTORE_CANCELLED", "CANCELLED",
+                                    provider_may_continue=active)
+    await audit_restore(job=job, resource=resource, actor=user, action="RESTORE_CANCELLED",
+                        outcome="CANCELLED", provider_may_continue=active)
+
+
+@app.post("/api/v1/jobs/{job_id}/cancel", status_code=204)
+async def cancel_job(job_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(require_principal)):
     """Cancel now, or, when a running statement holds the job's rows past CANCEL_LOCK_WAIT_S: mark the job
     CANCELLING (a plain UPDATE, compatible with the writers' KEY SHARE; workers stop at their next parent
     check), answer 202 and finish the cancel in the background once the rows are free. Only that finish makes
     the cancel final, under the same FOR UPDATE as before."""
     from fastapi.responses import Response
     from shared.db_retry import first_db_sqlstate
+    from shared.export_jobs import is_export_job
+    job = (await db.execute(select(Job).where(Job.id == _parse_uuid(job_id, "job_id")))).scalar_one_or_none()
+    if is_export_job(job):
+        return await _cancel_export(db, job, user)
+    if job and job.type == JobType.RESTORE:
+        resource = await db.get(Resource, job.resource_id) if job.resource_id else None
+        return await _cancel_recovery(db, job, resource, user)
     try:
-        await _cancel_job(job_id, db, lock_wait_s=CANCEL_LOCK_WAIT_S)
+        await _cancel_job(job_id, db, lock_wait_s=CANCEL_LOCK_WAIT_S, principal=user)
         return None
     except Exception as exc:
-        if first_db_sqlstate(exc) != "55P03":
+        if first_db_sqlstate(exc) not in _ROWS_BUSY:
             raise
     await db.rollback()
     jid = _parse_uuid(job_id, "job_id")
     await db.execute(text("SELECT set_config('lock_timeout', :t, true)"), {"t": f"{int(CANCEL_LOCK_WAIT_S * 1000)}ms"})
     await db.execute(text(
         "UPDATE jobs SET status = 'CANCELLING', result = (COALESCE(result::jsonb, '{}'::jsonb) "
-        "|| jsonb_build_object('cancel_requested_at', now()::text))::json "
-        "WHERE id = :j AND status IN ('QUEUED', 'RUNNING', 'RETRYING')"), {"j": jid})
+        "|| jsonb_build_object('cancel_requested_at', now()::text, 'cancel_actor', CAST(:actor AS jsonb)))::json "
+        "WHERE id = :j AND status IN ('QUEUED', 'RUNNING', 'RETRYING')"),
+        {"j": jid, "actor": json.dumps(principal_actor(user))})
     await db.commit()
     asyncio.create_task(_finish_cancel(jid))
     return Response(status_code=202)
 
 
-async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[float] = None):
-    """Cancel a job and fully revert any partial work.
+async def _stop_running_snapshots(db: AsyncSession, job_ids: list, marks: dict) -> None:
+    """Take what still runs in these jobs out of IN_PROGRESS and give its cursors back, in the caller's transaction.
+
+    FAILED + ``cancelled_at``: the backup-scheduler's ``_sweep_cancelled_snapshots`` deletes the rows and files. A
+    snapshot that is already COMPLETED or PARTIAL stays a backup: later backups start where it ended, so deleting it
+    lost its changes for good (rollout rehearsal 2026-12-24, F5)."""
+    stopped = (await db.execute(
+        text(
+            "UPDATE snapshots SET "
+            "  status = 'FAILED'::snapshotstatus, "
+            "  completed_at = NOW(), "
+            "  duration_secs = EXTRACT(EPOCH FROM (NOW() - started_at))::int, "
+            "  extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) || CAST(:marks AS jsonb) "
+            "               || jsonb_build_object('cancelled_at', NOW(), "
+            f"                                     'cancel_phase', '{CURSORS_GIVEN_BACK}'))::json "
+            " WHERE job_id = ANY(:ids) AND status = 'IN_PROGRESS' "
+            " RETURNING id"
+        ),
+        {"ids": job_ids, "marks": json.dumps(marks)},
+    )).scalars().all()
+    await give_cursors_back(db, stopped)
+
+
+async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[float] = None, principal=None):
+    """Cancel a job and revert the work that still runs; what had finished is kept.
 
     Concurrency model: the UI fires Cancel POSTs for every sibling job
     in a batch via Promise.all. Without serialization, three concurrent
@@ -1251,9 +1382,12 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
     SeaweedFS / Azure. See `_revert_snapshot_storage` for the per-
     snapshot cleanup. After this call:
       * `jobs.status` = CANCELLED, `completed_at` stamped.
-      * Every resource touched has `last_backup_status='CANCELLED'`.
+      * Every resource touched has `last_backup_status='CANCELLED'`,
+        except one whose backup of this job had already finished.
       * Every IN_PROGRESS snapshot this job owned is **deleted** —
-        along with its `snapshot_items` rows and underlying blobs.
+        along with its `snapshot_items` rows and underlying blobs —
+        and its cursors are given back (`_stop_running_snapshots`).
+      * A COMPLETED or PARTIAL snapshot of this job stays a backup.
       * Audit event BACKUP_CANCELLED / RESTORE_CANCELLED emitted with
         a summary of what was reverted.
 
@@ -1282,26 +1416,26 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
         _lock_key = job.spec.get("batch_id")
     if not _lock_key:
         _lock_key = str(job.id)
-    try:
-        await db.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
-            {"k": str(_lock_key)},
-        )
-    except Exception as _le:
-        # Lock acquisition is best-effort — falling through without it
-        # is safer than 500-ing the cancel button.
-        print(f"[JOB_SERVICE] cancel advisory_xact_lock failed (continuing): {_le}")
-
-    # FOR UPDATE: in-flight writers hold KEY SHARE on the parent, so cancellation
-    # waits for their commit instead of racing it (at most lock_wait_s, for this
-    # and every later row lock of the cancel).
+    # At most lock_wait_s for this lock and for every row lock of the cancel.
     if lock_wait_s:
         await db.execute(text("SELECT set_config('lock_timeout', :t, true)"), {"t": f"{int(lock_wait_s * 1000)}ms"})
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+        {"k": str(_lock_key)},
+    )
+
+    # FOR UPDATE: in-flight writers hold KEY SHARE on the parent, so cancellation
+    # waits for their commit instead of racing it.
     job = (await db.execute(select(Job).where(Job.id == job.id).with_for_update()
                             .execution_options(populate_existing=True))).scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 
+    # The first accepted cancellation owns the event even after process restart.
+    actor = principal_actor(principal)
+    if _cancel_requested(job):
+        saved = (job.result or {}).get("cancel_actor")
+        actor = {key: saved.get(key) for key in actor} if isinstance(saved, dict) else principal_actor(None)
     cancelled_copy_workflows = await cancel_copy_work(db, job_id=job.id, reason="job_cancelled")
 
     if job.status not in (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.RETRYING) and not _cancel_requested(job):
@@ -1341,49 +1475,7 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
                         ),
                         {"ids": sib_ids},
                     )
-                    await db.execute(
-                        text(
-                            "UPDATE snapshots SET "
-                            "  status = 'FAILED'::snapshotstatus, "
-                            "  completed_at = NOW(), "
-                            "  duration_secs = EXTRACT(EPOCH FROM "
-                            "                  (NOW() - started_at))::int, "
-                            "  extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
-                            "               || jsonb_build_object( "
-                            "                   'cancelled_at', NOW(), "
-                            "                   'cancelled_by_batch_cascade', true, "
-                            "                   'cancel_phase', "
-                            "                   'flip_pending_sweep'))::json "
-                            " WHERE job_id = ANY(:ids) "
-                            "   AND status = 'IN_PROGRESS'"
-                        ),
-                        {"ids": sib_ids},
-                    )
-                    # Full-revert semantics: also mark sibling
-                    # COMPLETED/PARTIAL snapshots so the sweep at
-                    # backup-scheduler:1019 deletes blobs+items+rows for
-                    # work that finished in the race window between
-                    # "user clicked cancel" and "this UPDATE ran." Status
-                    # stays as-is (the data was genuinely walked); the
-                    # cancelled_at marker is enough for the sweep to
-                    # pick it up. Previous successful snapshots for the
-                    # same resource have a different job_id and are
-                    # untouched.
-                    await db.execute(
-                        text(
-                            "UPDATE snapshots SET "
-                            "  extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
-                            "               || jsonb_build_object( "
-                            "                   'cancelled_at', NOW(), "
-                            "                   'cancelled_by_batch_cascade', true, "
-                            "                   'cancel_phase', "
-                            "                   'completed_before_cancel'))::json "
-                            " WHERE job_id = ANY(:ids) "
-                            "   AND status IN ('COMPLETED', 'PARTIAL') "
-                            "   AND (extra_data::jsonb ->> 'cancelled_at') IS NULL"
-                        ),
-                        {"ids": sib_ids},
-                    )
+                    await _stop_running_snapshots(db, sib_ids, {"cancelled_by_batch_cascade": True})
                     print(
                         f"[JOB_SERVICE] cancel-on-terminal cascaded to "
                         f"{len(sib_ids)} sibling job(s) in batch "
@@ -1405,6 +1497,8 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
                     f"{batch_id_t} -> CANCELLED (job {job.id} was already "
                     f"{job.status.value if hasattr(job.status, 'value') else job.status})"
                 )
+        except (SQLAlchemyError, OSError):
+            raise       # the transaction is gone and with it the cancel
         except Exception as _be:
             print(
                 f"[JOB_SERVICE] cancel-on-terminal batch flip for "
@@ -1433,17 +1527,6 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
                      "snapshots_reverted": 0}
 
     if resource_ids:
-        # Only BACKUP jobs own the resource's backup bookkeeping. For a
-        # RESTORE/EXPORT job, job.resource_id is the SOURCE resource whose
-        # last backup is intact — stamping CANCELLED here dropped it out
-        # of the protection report (report-service counts
-        # last_backup_status == 'COMPLETED') and pointed
-        # last_backup_job_id at a restore job.
-        if job.type == JobType.BACKUP:
-            await db.execute(
-                text("UPDATE resources SET last_backup_status = 'CANCELLED', last_backup_job_id = :jid WHERE id = ANY(:ids)"),
-                {"jid": job.id, "ids": resource_ids},
-            )
         # Atomic flip — was destructive delete, caused two real prod
         # incidents:
         #
@@ -1484,67 +1567,23 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
         revert_totals["snapshots_reverted"] = int(agg.n_snaps or 0) if agg else 0
         revert_totals["items_reverted"] = int(agg.n_items or 0) if agg else 0
         revert_totals["bytes_reverted"] = int(agg.n_bytes or 0) if agg else 0
-        # The atomic flip itself — single UPDATE, no per-row Python.
-        # status=FAILED so the UI's IN_PROGRESS filter stops showing
-        # the row immediately. extra_data.cancelled_at is the durable
-        # marker the reaper keys on; extra_data.cancelled_by_job_id
-        # gives operators a clean trail back to the cancel event.
-        #
-        # Cast through ::jsonb so the `||` concat operator works even
-        # though the column is plain JSON in the model
-        # (shared/models.py:216). The trailing ::json coerces the
-        # jsonb result back to the column type so UPDATE doesn't trip
-        # an implicit-cast warning. Same idea is used by the reaper
-        # SQL in backup-scheduler.
-        # IN_PROGRESS branch — race-safe flip to FAILED + cancelled_at
-        # marker so the sweep at backup-scheduler:1019 reaps blobs + items
-        # + snapshot row. Worker self-flips on its next _is_job_cancelled
-        # check would also reach this state, but doing it here closes the
-        # window where the worker is still inside a Graph page.
-        await db.execute(
-            text(
-                "UPDATE snapshots SET "
-                "  status = 'FAILED'::snapshotstatus, "
-                "  completed_at = NOW(), "
-                "  duration_secs = EXTRACT(EPOCH FROM (NOW() - started_at))::int, "
-                "  extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
-                "               || jsonb_build_object( "
-                "                   'cancelled_at', NOW(), "
-                "                   'cancelled_by_job_id', cast(:jid AS text), "
-                "                   'cancel_phase', 'flip_pending_sweep'))::json "
-                " WHERE job_id = cast(:jid AS uuid) AND status = 'IN_PROGRESS'"
-            ),
-            {"jid": str(job.id)},
-        )
-        # COMPLETED / PARTIAL branch — the snapshot already stamped a
-        # terminal state in the milliseconds before cancel landed (race
-        # observed 2026-05-17: Gajraj USER_CHATS 18:59:44 COMPLETED, then
-        # batch cancel at 19:04:47). Per operator requirement, a cancelled
-        # backup must leave NO durable artifacts — its blobs and rows
-        # must be purged so the next incremental anchors against the
-        # PREVIOUS successful snapshot, not the cancelled one. We keep
-        # snapshot.status here (don't downgrade COMPLETED to FAILED — it
-        # genuinely walked the data) but stamp the cancelled_at marker so
-        # the sweep picks it up. The sweep's WHERE-clause already accepts
-        # "cancelled_at IS NOT NULL" as sufficient for revert regardless
-        # of snapshot.status, so blob teardown + row delete will follow.
-        # Previous successful snapshots for the same resource have a
-        # different job_id and are untouched.
-        await db.execute(
-            text(
-                "UPDATE snapshots SET "
-                "  extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
-                "               || jsonb_build_object( "
-                "                   'cancelled_at', NOW(), "
-                "                   'cancelled_by_job_id', cast(:jid AS text), "
-                "                   'cancel_phase', "
-                "                   'completed_before_cancel'))::json "
-                " WHERE job_id = cast(:jid AS uuid) "
-                "   AND status IN ('COMPLETED', 'PARTIAL') "
-                "   AND (extra_data::jsonb ->> 'cancelled_at') IS NULL"
-            ),
-            {"jid": str(job.id)},
-        )
+        # The flip itself. Before the resources are touched: a worker's cursor
+        # write locks its snapshot first, then the resource.
+        await _stop_running_snapshots(db, [job.id], {"cancelled_by_job_id": str(job.id)})
+        # Only BACKUP jobs own the resource's backup bookkeeping. For a
+        # RESTORE/EXPORT job, job.resource_id is the SOURCE resource whose
+        # last backup is intact — stamping CANCELLED here dropped it out
+        # of the protection report (report-service counts
+        # last_backup_status == 'COMPLETED') and pointed
+        # last_backup_job_id at a restore job. A resource whose backup of
+        # this job had finished keeps that backup, and says so.
+        if job.type == JobType.BACKUP:
+            await db.execute(
+                text("UPDATE resources SET last_backup_status = 'CANCELLED', last_backup_job_id = :jid WHERE id = ANY(:ids) "
+                     "AND NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.job_id = :jid AND s.resource_id = resources.id "
+                     "AND s.status IN ('COMPLETED', 'PARTIAL') AND s.extra_data->>'cancelled_at' IS NULL)"),
+                {"jid": job.id, "ids": resource_ids},
+            )
 
     await db.flush()
 
@@ -1609,49 +1648,7 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
                         ),
                         {"ids": sib_ids},
                     )
-                    await db.execute(
-                        text(
-                            "UPDATE snapshots SET "
-                            "  status = 'FAILED'::snapshotstatus, "
-                            "  completed_at = NOW(), "
-                            "  duration_secs = EXTRACT(EPOCH FROM "
-                            "                  (NOW() - started_at))::int, "
-                            "  extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
-                            "               || jsonb_build_object( "
-                            "                   'cancelled_at', NOW(), "
-                            "                   'cancelled_by_batch_cascade', true, "
-                            "                   'cancel_phase', "
-                            "                   'flip_pending_sweep'))::json "
-                            " WHERE job_id = ANY(:ids) "
-                            "   AND status = 'IN_PROGRESS'"
-                        ),
-                        {"ids": sib_ids},
-                    )
-                    # Full-revert semantics: also mark sibling
-                    # COMPLETED/PARTIAL snapshots so the sweep at
-                    # backup-scheduler:1019 deletes blobs+items+rows for
-                    # work that finished in the race window between
-                    # "user clicked cancel" and "this UPDATE ran." Status
-                    # stays as-is (the data was genuinely walked); the
-                    # cancelled_at marker is enough for the sweep to
-                    # pick it up. Previous successful snapshots for the
-                    # same resource have a different job_id and are
-                    # untouched.
-                    await db.execute(
-                        text(
-                            "UPDATE snapshots SET "
-                            "  extra_data = (COALESCE(extra_data::jsonb, '{}'::jsonb) "
-                            "               || jsonb_build_object( "
-                            "                   'cancelled_at', NOW(), "
-                            "                   'cancelled_by_batch_cascade', true, "
-                            "                   'cancel_phase', "
-                            "                   'completed_before_cancel'))::json "
-                            " WHERE job_id = ANY(:ids) "
-                            "   AND status IN ('COMPLETED', 'PARTIAL') "
-                            "   AND (extra_data::jsonb ->> 'cancelled_at') IS NULL"
-                        ),
-                        {"ids": sib_ids},
-                    )
+                    await _stop_running_snapshots(db, sib_ids, {"cancelled_by_batch_cascade": True})
                     print(
                         f"[JOB_SERVICE] cancel cascaded to "
                         f"{len(sib_ids)} sibling job(s) in batch "
@@ -1676,6 +1673,8 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
                     f"[JOB_SERVICE] cancel force-flipped batch "
                     f"{batch_id} -> CANCELLED (user-initiated cascade)"
                 )
+    except (SQLAlchemyError, OSError):
+        raise       # the transaction is gone and with it the whole cancel, the job's own part too
     except Exception as _be:
         print(
             f"[JOB_SERVICE] cancel batch finalize for job={job.id} "
@@ -1693,7 +1692,7 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
             await _client.post(f"{settings.AUDIT_SERVICE_URL}/api/v1/audit/log", headers=internal_audit_headers(), json={
                 "action": action,
                 "tenant_id": str(job.tenant_id) if job.tenant_id else None,
-                "actor_type": "USER",
+                **actor,
                 "resource_id": str(job.resource_id) if job.resource_id else None,
                 "outcome": "CANCELLED",
                 "job_id": str(job.id),
@@ -1744,7 +1743,7 @@ async def _cancel_job(job_id: str, db: AsyncSession, *, lock_wait_s: Optional[fl
 
 
 @app.post("/api/v1/jobs/{job_id}/retry", dependencies=[Depends(require_principal)])
-async def retry_job(job_id: str, db: AsyncSession = Depends(get_db)):
+async def retry_job(job_id: str, db: AsyncSession = Depends(get_db), principal: dict = Depends(require_principal)):
     """Re-run the work of a terminal job.
 
     History (2026-08-18, "retry button is not working"): this used to flip
@@ -1781,7 +1780,7 @@ async def retry_job(job_id: str, db: AsyncSession = Depends(get_db)):
         )
     # Same code path as POST /backups/trigger-user/{id} — one behavior.
     return await trigger_bulk_backup(
-        resource_id=str(job.resource_id), request=None, db=db,
+        resource_id=str(job.resource_id), request=None, db=db, principal=principal,
     )
 
 
@@ -1835,6 +1834,7 @@ async def _route_single_trigger(
     priority: int,
     note: Optional[str] = None,
     trigger_label: str = "MANUAL",
+    principal=None,
 ) -> Optional[Dict]:
     """Single-resource trigger with Tier-2 auto-discovery gap-fill.
 
@@ -1887,12 +1887,13 @@ async def _route_single_trigger(
         priority=priority,
         note=note,
         trigger_label=trigger_label,
+        principal=principal,
         batch_id=str(uuid4()),
     )
 
 
 @app.post("/api/v1/backups/trigger", response_model=JobResponse, dependencies=[Depends(require_principal)])
-async def trigger_backup(request: TriggerBackupRequest, db: AsyncSession = Depends(get_db)):
+async def trigger_backup(request: TriggerBackupRequest, db: AsyncSession = Depends(get_db), principal: dict = Depends(require_principal)):
     # Fetch resource to get tenant info
     resource_uuid = _parse_uuid(request.resourceId, "resourceId")
     resource_stmt = select(Resource).where(Resource.id == resource_uuid)
@@ -1938,7 +1939,7 @@ async def trigger_backup(request: TriggerBackupRequest, db: AsyncSession = Depen
         full_backup=effective_full_backup,
         priority=request.priority or 1,
         note=request.note,
-        trigger_label="MANUAL",
+        trigger_label="MANUAL", principal=principal,
     )
     if batched:
         # _create_batch_backup_jobs returns a list of BATCH-job dicts
@@ -2028,7 +2029,7 @@ async def trigger_backup(request: TriggerBackupRequest, db: AsyncSession = Depen
 
     await emit_backup_triggered(
         job=job, resource=resource,
-        trigger_label="MANUAL", full_backup=effective_full_backup,
+        trigger_label="MANUAL", full_backup=effective_full_backup, **principal_actor(principal),
         extra_details={"note": request.note} if request.note else None,
     )
 
@@ -2042,7 +2043,7 @@ async def trigger_backup(request: TriggerBackupRequest, db: AsyncSession = Depen
 
 @app.post("/api/v1/backups/trigger-user/{resource_id}", dependencies=[Depends(require_principal)])
 @app.post("/api/v1/backups/trigger-bulk", dependencies=[Depends(require_principal)])
-async def trigger_bulk_backup(resource_id: str = None, request: TriggerBulkBackupRequest = None, db: AsyncSession = Depends(get_db)):
+async def trigger_bulk_backup(resource_id: str = None, request: TriggerBulkBackupRequest = None, db: AsyncSession = Depends(get_db), principal: dict = Depends(require_principal)):
     if request and request.resourceIds:
         # Fetch all resources with tenant info
         resources_map = {}
@@ -2075,7 +2076,7 @@ async def trigger_bulk_backup(resource_id: str = None, request: TriggerBulkBacku
             full_backup=request.fullBackup or False,
             priority=request.priority or 1,
             note=request.note,
-            trigger_label="MANUAL_BATCH",
+            trigger_label="MANUAL_BATCH", principal=principal,
             batch_id=request.batchId or str(uuid4()),
             tier2=bool(getattr(request, "tier2", False)),
         )
@@ -2117,7 +2118,7 @@ async def trigger_bulk_backup(resource_id: str = None, request: TriggerBulkBacku
             full_backup=effective_full_backup,
             priority=1,
             note=None,
-            trigger_label="MANUAL",
+            trigger_label="MANUAL", principal=principal,
         )
         if batched:
             first = batched[0] if isinstance(batched, list) and batched else None
@@ -2177,14 +2178,14 @@ async def trigger_bulk_backup(resource_id: str = None, request: TriggerBulkBacku
 
         await emit_backup_triggered(
             job=job, resource=res,
-            trigger_label="MANUAL", full_backup=effective_full_backup,
+            trigger_label="MANUAL", full_backup=effective_full_backup, **principal_actor(principal),
         )
         return {"jobId": str(job.id), "status": "QUEUED", "resourceId": resource_id}
     return {"error": "No resources provided"}
 
 
 @app.post("/api/v1/backups/trigger-datasource", dependencies=[Depends(require_principal)])
-async def trigger_datasource_backup(request: TriggerDatasourceBackupRequest, db: AsyncSession = Depends(get_db)):
+async def trigger_datasource_backup(request: TriggerDatasourceBackupRequest, db: AsyncSession = Depends(get_db), principal: dict = Depends(require_principal)):
     service_key = (request.serviceType or "").lower()
     resource_types = M365_RESOURCE_TYPES if service_key == "m365" else AZURE_RESOURCE_TYPES if service_key == "azure" else None
     if resource_types is None:
@@ -2301,7 +2302,7 @@ async def trigger_datasource_backup(request: TriggerDatasourceBackupRequest, db:
         full_backup=request.fullBackup or False,
         priority=request.priority or 1,
         note=request.note,
-        trigger_label=f"MANUAL_DATASOURCE_{service_key.upper()}",
+        trigger_label=f"MANUAL_DATASOURCE_{service_key.upper()}", principal=principal,
         batch_id=batch_id,
     )
     # Emit an audit event for the gap-fill rather than mutating the
@@ -2311,7 +2312,7 @@ async def trigger_datasource_backup(request: TriggerDatasourceBackupRequest, db:
         try:
             from shared.audit import emit_audit_event
             await emit_audit_event(
-                action="BULK_BACKUP_PENDING_DISCOVERY",
+                action="BULK_BACKUP_PENDING_DISCOVERY", **principal_actor(principal),
                 tenant_id=str(tenant_uuid),
                 resource_type=service_key.upper(),
                 details={
@@ -2491,6 +2492,42 @@ async def _chat_request_statement(db, request, snapshot_ids):
         raise HTTPException(400, detail={'error': str(exc)}) from exc
 
 
+async def _dispatch_recovery(db, job, resource, spec, resource_type):
+    """Record submission first. A failed broker confirm races worker pickup."""
+    azure = resource_type in AZURE_RESTORE_QUEUE_BY_TYPE
+
+    async def record(action, outcome, **extra):
+        if azure:
+            await audit_restore(job=job, resource=resource, action=action, outcome=outcome, **extra)
+        else:
+            await audit_recovery(recovery_scope(job, resource), action, outcome, **extra)
+
+    await record("RESTORE_TRIGGERED", "IN_PROGRESS")
+    try:
+        if not settings.RABBITMQ_ENABLED or not message_bus.exchange:
+            raise RuntimeError("Recovery queue unavailable")
+        message = create_restore_message(
+            job_id=str(job.id), restore_type=job.spec["restore_type"],
+            snapshot_ids=job.spec["snapshot_ids"], item_ids=job.spec["item_ids"],
+            resource_id=str(resource.id), tenant_id=str(job.tenant_id),
+            resource_type=resource_type, spec=spec,
+        )
+        await message_bus.publish(message["queue"], message, priority=message["priority"])
+    except Exception:
+        # If the worker already owns the job, its result is authoritative.
+        current = await db.get(Job, job.id, populate_existing=True, with_for_update=True)
+        if current.status == JobStatus.QUEUED:
+            current.status = JobStatus.FAILED
+            current.error_message = "Azure recovery could not be queued" if azure else "Recovery could not be queued"
+            current.completed_at = datetime.utcnow()
+            await db.commit()
+            await record("RESTORE_FAILED", "FAILURE", stage="dispatch")
+            raise HTTPException(503, current.error_message) from None
+        await db.commit()
+    return {"jobId": str(job.id), "status": job.status.value, "restoreType": job.spec["restore_type"],
+            "snapshotCount": len(job.spec["snapshot_ids"]), "itemCount": len(job.spec["item_ids"])}
+
+
 @app.post("/api/v1/jobs/restore")
 @app.post("/api/v1/jobs/restore/mailbox")
 @app.post("/api/v1/jobs/restore/onedrive")
@@ -2599,6 +2636,7 @@ async def trigger_restore(
     from sqlalchemy import select as sa_select
     tenant_id = None
     resource_id = None
+    resource = None
     snapshot = None
     if snapshot_ids:
         stmt = sa_select(Snapshot).where(Snapshot.id == _parse_uuid(snapshot_ids[0], "snapshotId"))
@@ -2670,6 +2708,8 @@ async def trigger_restore(
         resource_id=resource_id,
         resource_ids=[*scope_targets.keys(), *(r.id for r in dest_targets.values())],
     )
+    if resource_type in AZURE_RESTORE_QUEUE_BY_TYPE:
+        job_spec["azureResourceType"] = resource_type
     job = Job(
         id=uuid4(),
         type=JobType.RESTORE,
@@ -2687,7 +2727,10 @@ async def trigger_restore(
     await db.commit()
 
     # Publish to RabbitMQ
-    if settings.RABBITMQ_ENABLED:
+    if resource_type in AZURE_RESTORE_QUEUE_BY_TYPE or restore_type not in EXPORT_RESTORE_TYPES:
+        return await _dispatch_recovery(db, job, resource, spec, resource_type)
+
+    async with export_dispatch(db, job, resource, message_bus):
         restore_message = create_restore_message(
             job_id=str(job.id),
             restore_type=restore_type,
@@ -2737,36 +2780,9 @@ async def trigger_restore(
         queue = restore_message.get("queue") or pick_restore_queue(total_bytes=total_bytes)
         await message_bus.publish(queue, restore_message, priority=restore_message.get("priority", 5))
 
-    # Audit trail — RESTORE_TRIGGERED. Mirrors the BACKUP_TRIGGERED
-    # emission so the audit feed and the activity page have matching
-    # lifecycle entries for restore jobs. Non-blocking: if audit-service
-    # is down we don't fail the restore.
-    try:
-        import httpx as _httpx
-        async with _httpx.AsyncClient(timeout=5.0) as _client:
-            await _client.post(f"{settings.AUDIT_SERVICE_URL}/api/v1/audit/log", headers=internal_audit_headers(), json={
-                "action": "RESTORE_TRIGGERED",
-                "tenant_id": tenant_id,
-                "actor_type": "USER",
-                "actor_id": str(user.get("id")) if user.get("id") else None,
-                "actor_email": user.get("email"),
-                "resource_id": resource_id,
-                "resource_type": resource_type,
-                "outcome": "PENDING",
-                "job_id": str(job.id),
-                "details": {
-                    "restore_type": restore_type,
-                    "snapshot_count": len(snapshot_ids),
-                    "item_count": len(item_ids),
-                    "azure_restore_mode": spec.get("azureRestoreMode"),
-                },
-            })
-    except Exception:
-        pass
-
     return {
         "jobId": str(job.id),
-        "status": "QUEUED",
+        "status": job.status.value,
         "restoreType": restore_type,
         "snapshotCount": len(snapshot_ids),
         "itemCount": len(item_ids),
@@ -2792,16 +2808,66 @@ async def get_restore_status(
     return _job_status_body(job)
 
 
-@app.get("/api/v1/jobs/restore/history", dependencies=[Depends(require_principal)])
-async def get_restore_history(page: int = 1, size: int = 50, db: AsyncSession = Depends(get_db)):
-    stmt = (
-        select(Job).where(Job.type == JobType.RESTORE)
-        .order_by(Job.created_at.desc(), Job.id.desc())
-        .offset((page-1)*size).limit(size)
-    )
-    result = await db.execute(stmt)
-    jobs = result.scalars().all()
-    return {"content": [{"id": str(j.id), "status": j.status.value, "createdAt": j.created_at.isoformat()} for j in jobs], "totalPages": 1, "totalElements": len(jobs), "size": size, "number": page}
+@app.get("/api/v1/jobs/restore/history")
+async def get_restore_history(
+    page: int = Query(1, ge=1),
+    size: int = Query(50, ge=1, le=100),
+    tenant_id: Optional[UUID] = Query(None, alias="tenantId"),
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(get_current_user_from_token),
+):
+    """List only entitled restores. Apply ownership before counting or paging."""
+    if not user.get("id"):
+        raise HTTPException(401, detail={"error": "AUTH_REQUIRED"})
+    tenants = await entitled_tenants(db, user)
+    if tenant_id is not None:
+        tenants = tenants.intersection({tenant_id})
+    offset = (page - 1) * size
+    total = 0
+    content = []
+    if tenants:
+        # Resource ownership can change after job creation. A spec userId or a
+        # single resource join cannot authorize a multi-resource job. Stream
+        # candidates so exact totals don't retain the full history in memory.
+        from shared.export_jobs import activity_operation
+        from sqlalchemy.orm import load_only
+
+        stmt = (
+            select(Job).where(Job.type == JobType.RESTORE, Job.tenant_id.in_(tenants))
+            .options(load_only(Job.id, Job.type, Job.tenant_id, Job.resource_id,
+                               Job.status, Job.created_at, Job.spec))
+            .order_by(Job.created_at.desc(), Job.id.desc())
+            .execution_options(yield_per=100)
+        )
+        rows = await db.stream_scalars(stmt)
+        try:
+            async for job in rows:
+                if job.spec is not None and not isinstance(job.spec, dict):
+                    continue
+                spec = job.spec or {}
+                mode = spec.get("restore_type") or spec.get("restoreType")
+                if mode is not None and not isinstance(mode, str):
+                    continue
+                if activity_operation(job) == "EXPORT":
+                    continue
+                try:
+                    await ensure_job_access(db, user, job)
+                except HTTPException as exc:
+                    if exc.status_code in (400, 403, 404):
+                        continue
+                    raise
+                if offset <= total < offset + size:
+                    entry = {"id": str(job.id), "status": job.status.value,
+                             "createdAt": job.created_at.isoformat()}
+                    if mode in ("IN_PLACE", "CROSS_USER", "CROSS_RESOURCE"):
+                        entry["restoreType"] = mode
+                    content.append(entry)
+                total += 1
+        finally:
+            await rows.close()
+    return {"tenantId": str(tenant_id) if tenant_id else None,
+            "content": content, "totalPages": (total + size - 1) // size,
+            "totalElements": total, "size": size, "number": page}
 
 
 @app.post("/api/v1/jobs/export")
@@ -2844,6 +2910,7 @@ async def trigger_export(
 
     tenant_id = None
     resource_id = None
+    resource = None
     resource_type = None
     snapshot = None
     if snapshot_ids:
@@ -2897,7 +2964,7 @@ async def trigger_export(
 
     job = Job(
         id=uuid4(),
-        type=JobType.EXPORT,
+        type=JobType.RESTORE if restore_type in ("IN_PLACE", "CROSS_USER", "CROSS_RESOURCE") else JobType.EXPORT,
         tenant_id=UUID(tenant_id) if tenant_id else None,
         resource_id=UUID(resource_id) if resource_id else None,
         status=JobStatus.QUEUED,
@@ -2907,7 +2974,11 @@ async def trigger_export(
     db.add(job)
     await db.commit()  # commit before publish so worker finds job
 
-    if settings.RABBITMQ_ENABLED:
+    if job.type == JobType.RESTORE:
+        await _dispatch_recovery(db, job, resource, spec, resource_type)
+        return {"jobId": str(job.id)}
+
+    async with export_dispatch(db, job, resource, message_bus):
         # Reuse the restore pipeline: restore-worker already has EXPORT_ZIP,
         # EXPORT_PST, and DOWNLOAD handlers routed off its restore queues.
         # Publishing here means the dedicated export.normal queue stays
@@ -2954,39 +3025,6 @@ async def trigger_export(
             include_attachments=bool(spec.get("includeAttachments", True)),
         )
         await message_bus.publish(queue, restore_message, priority=restore_message.get("priority", 5))
-    else:
-        print(f"[JOB_SERVICE] RabbitMQ not enabled, export job {job.id} will stay QUEUED")
-
-    # Audit: EXPORT_TRIGGERED — captures who exported what, when, and which
-    # items/snapshots are in scope so the trail is reconstructable for
-    # compliance review. Non-blocking: if audit-service is down we don't
-    # fail the export itself.
-    try:
-        import httpx as _httpx
-        async with _httpx.AsyncClient(timeout=5.0) as _c:
-            await _c.post(f"{settings.AUDIT_SERVICE_URL}/api/v1/audit/log", headers=internal_audit_headers(), json={
-                "action": "EXPORT_TRIGGERED",
-                "tenant_id": tenant_id,
-                "actor_type": "USER",
-                # The route is authenticated now, so the trail can name who
-                # asked instead of recording an anonymous export.
-                "actor_id": str(user.get("id")) if user.get("id") else None,
-                "actor_email": user.get("email"),
-                "resource_id": resource_id,
-                "resource_type": resource_type,
-                "outcome": "SUCCESS",
-                "job_id": str(job.id),
-                "details": {
-                    "restoreType": restore_type,
-                    "snapshotIds": snapshot_ids,
-                    "itemIds": item_ids,
-                    "itemCount": len(item_ids),
-                    "snapshotCount": len(snapshot_ids),
-                },
-            })
-    except Exception:
-        pass
-
     return {"jobId": str(job.id)}
 
 
@@ -3147,58 +3185,38 @@ async def sharepoint_download(
     if not resource:
         raise HTTPException(status_code=404, detail="Resource not found")
     resource_type = resource.type.value if hasattr(resource.type, "value") else str(resource.type)
-    if resource_type != "SHAREPOINT":
+    if resource_type not in {"SHAREPOINT", "SHAREPOINT_SITE"}:
         raise HTTPException(status_code=400, detail=f"Resource is not SharePoint (got {resource_type})")
 
-    snapshot_ids: List[str] = []
-    item_ids: List[str] = []
-    preserve_tree = True
-    export_format = "ZIP"
-
-    if scope == "site":
-        snap_id = request.get("snapshotId")
-        if not snap_id:
-            # Pick the latest completed snapshot for the site.
-            stmt = select(Snapshot).where(Snapshot.resource_id == resource.id).order_by(Snapshot.created_at.desc()).limit(1)
-            latest = (await db.execute(stmt)).scalar_one_or_none()
-            if not latest:
-                raise HTTPException(status_code=404, detail="No snapshot found for SharePoint site")
-            snap_id = str(latest.id)
-        snapshot_ids = [snap_id]
-
-    elif scope == "folder":
+    # Pass the chosen point plus literal folder to the same newest-wins
+    # resolver as Recovery. Expanding a prefix across history included
+    # siblings, old versions and files that have since moved or disappeared.
+    item_ids, folder_paths = [], []
+    if scope == "folder":
         folder_path = request.get("folderPath")
-        snap_id = request.get("snapshotId")
-        if not folder_path:
+        if not isinstance(folder_path, str) or not folder_path.strip():
             raise HTTPException(status_code=400, detail="folderPath required for scope=folder")
-        stmt = select(SnapshotItem).where(
-            SnapshotItem.folder_path.startswith(folder_path),
-        )
-        if snap_id:
-            from shared.snapshot_reuse import SnapshotNotFound, items_scope   # an overlay inherits list rows
-            try:
-                stmt = stmt.where(await items_scope(db, _parse_uuid(snap_id, "snapshotId")))
-            except SnapshotNotFound:
-                raise HTTPException(status_code=404, detail="Snapshot not found")
-        else:
-            # Restrict to snapshots of this resource so a bare folderPath
-            # can't bleed across sites.
-            sub = select(Snapshot.id).where(Snapshot.resource_id == resource.id)
-            stmt = stmt.where(SnapshotItem.snapshot_id.in_(sub))
-        items = (await db.execute(stmt)).scalars().all()
-        if not items:
-            raise HTTPException(status_code=404, detail=f"No items under folder {folder_path!r}")
-        item_ids = [str(i.id) for i in items]
-        # preserveTree stays True — a folder download must keep the tree even
-        # if the folder happens to have a single file inside.
+        folder_paths = [folder_path]
 
-    else:  # scope == "file"
-        item_id = request.get("itemId")
-        if not item_id:
+    if scope == "file":
+        if not request.get("itemId"):
             raise HTTPException(status_code=400, detail="itemId required for scope=file")
-        item_ids = [item_id]
-        preserve_tree = False
-        export_format = "ORIGINAL"
+        item = await db.get(SnapshotItem, _parse_uuid(request["itemId"], "itemId"))
+        point = await db.get(Snapshot, item.snapshot_id) if item else None
+        if not point or point.resource_id != resource.id:
+            raise HTTPException(status_code=404, detail="File not found on this site")
+        item_ids = [str(item.id)]
+    else:
+        if request.get("snapshotId"):
+            point = await db.get(Snapshot, _parse_uuid(request["snapshotId"], "snapshotId"))
+        else:
+            point = (await db.execute(select(Snapshot).where(
+                Snapshot.resource_id == resource.id,
+                Snapshot.status.in_([SnapshotStatus.COMPLETED, SnapshotStatus.PARTIAL]),
+            ).order_by(Snapshot.created_at.desc(), Snapshot.id.desc()).limit(1))).scalar_one_or_none()
+        if not point or point.resource_id != resource.id:
+            raise HTTPException(status_code=404, detail="Snapshot not found on this site")
+    snapshot_ids = [str(point.id)]
 
     # Reuse the existing export pipeline — same audit, same worker path,
     # same download endpoint — so this wrapper doesn't duplicate plumbing.
@@ -3206,8 +3224,9 @@ async def sharepoint_download(
         "restoreType": "EXPORT_ZIP",
         "snapshotIds": snapshot_ids,
         "itemIds": item_ids,
-        "preserveTree": preserve_tree,
-        "exportFormat": export_format,
+        "folderPaths": folder_paths,
+        "preserveTree": scope != "file",
+        "exportFormat": "ORIGINAL" if scope == "file" else "ZIP",
         "scope": scope,
     }
     return await trigger_export(body, db, user)
@@ -3230,203 +3249,220 @@ async def get_export_status(
     return _job_status_body(job)
 
 
+@app.get("/api/v1/exports/{job_id}/download")
 @app.get("/api/v1/jobs/export/{job_id}/download")
 async def download_export_zip(
     job_id: str,
     db: AsyncSession = Depends(get_db),
     user: dict = Depends(get_current_user_from_token),
+    probe: bool = False,
 ):
-    """Stream the export ZIP back to the user.
-
-    Restore-worker uploads the built ZIP to the `exports` Azure container at
-    `exports/{job_id}/export_{timestamp}.zip` and stores the path in
-    `Job.spec.result.blob_path`. We:
-      1. Look up the job + verify it's COMPLETED/PARTIAL + EXPORT_ZIP-typed
-      2. Download the blob bytes from `exports`
-      3. Stream them back as a ZIP attachment
-
-    Without this, the frontend gets a 404 when it tries to download — what was
-    happening on Recovery exports.
-
-    Authorization (see export_authz): this route had none, and it is the one
-    that actually hands over the bytes — chat-export-worker publishes this URL
-    as `Job.result.signed_url`, so a bare job id was a download token for
-    anyone. The gate runs before the readiness check so probing a foreign job
-    cannot distinguish "not ready" from "not yours"."""
-    from fastapi.responses import StreamingResponse
+    """Authorize before checking readiness. A probe verifies the first read
+    without initiating a full transfer or recording a successful download.
+    """
     job = await db.get(Job, _parse_uuid(job_id, "job_id"))
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     await ensure_job_access(db, user, job)
     status_val = job.status.value if hasattr(job.status, "value") else str(job.status)
+    from shared.audit import emit_audit_event
+
+    spec = job.spec or {}
+    result = job.result or {}
+    raw = result.get("output_mode") == "raw_single"
+    path = result.get("source_blob_path") if raw else result.get("blob_path") or result.get("blobPath")
+    filename = (result.get("original_name") if raw else (path or "").rsplit("/", 1)[-1])
+    filename = filename or f"export_{job_id}.{'bin' if raw else 'zip'}"
+    items = spec_scope_ids(spec, "item_ids", "itemIds")
+    resource = await db.get(Resource, job.resource_id) if job.resource_id else None
+    snapshots = spec_scope_ids(spec, "snapshot_ids", "snapshotIds")
+    try:
+        snapshot_id = str(UUID(str(snapshots[0]))) if snapshots else None
+    except ValueError:
+        snapshot_id = None
+    details = {
+        "download_id": str(uuid4()), "mode": "export", "probe": probe,
+        "filename": filename, "restoreType": spec.get("restore_type") or spec.get("restoreType") or "EXPORT_ZIP",
+        "snapshotIds": snapshots,
+        "itemIds": items, "itemCount": len(items),
+    }
+    if not raw:
+        details["blobPath"] = path
+    actor = dict(
+        tenant_id=str(job.tenant_id) if job.tenant_id else spec.get("tenantId"),
+        actor_type="USER", actor_id=str(user["id"]) if user.get("id") else None,
+        actor_email=user.get("email"), job_id=str(job.id),
+        resource_id=str(job.resource_id) if job.resource_id else spec.get("resourceId"),
+        snapshot_id=snapshot_id, resource_name=resource.display_name if resource else "",
+        resource_type=getattr(resource.type, "value", resource.type) if resource else spec.get("resourceType"),
+    )
+
+    async def record(reason=None, sent=0):
+        if reason == "CLIENT_DISCONNECTED":
+            action, outcome = "EXPORT_DOWNLOAD_CANCELLED", "CANCELLED"
+        elif reason:
+            action, outcome = "EXPORT_DOWNLOAD_FAILED", "FAILURE"
+        else:
+            action, outcome = "EXPORT_DOWNLOADED", "SUCCESS"
+        await emit_audit_event(
+            action=action, outcome=outcome, **actor,
+            details={**details, "bytesSent": sent, **({"reason": reason} if reason else {})},
+        )
+
+    if not probe:
+        await emit_audit_event(action="EXPORT_DOWNLOAD_STARTED", outcome="IN_PROGRESS",
+                               **actor, details=dict(details))
+
     if status_val not in ("COMPLETED", "PARTIAL"):  # PARTIAL: some items failed, file still served
+        await record("NOT_READY")
         raise HTTPException(status_code=409, detail=f"Export not ready (status={status_val})")
 
-    # Worker persists upload metadata in Job.result (not Job.spec).
-    result = job.result or {}
-    output_mode = result.get("output_mode", "zip")
+    from shared.export_jobs import export_availability
+    availability = export_availability(job)
+    if availability.get("exportExpired"):
+        details.update(availability)
+        await record("EXPORT_EXPIRED")
+        raise HTTPException(410, "Export expired. Create a new export.",
+                            headers={"Cache-Control": "private, no-store"})
 
+    try:
+        if not path:
+            raise HTTPException(422, "Export produced no file. Check Activity for failed items.")
+        return await _open_export(result, job.tenant_id, path, filename, raw, probe, details, record)
+    except asyncio.CancelledError:
+        if not probe:
+            await record("CLIENT_DISCONNECTED")
+        raise
+    except HTTPException as exc:
+        await record(f"HTTP_{exc.status_code}")
+        raise
+    except Exception:
+        await record("STORAGE_UNAVAILABLE")
+        raise HTTPException(503, "Export storage unavailable. Please retry.") from None
+
+
+async def _open_export(result, tenant_id, path, filename, raw, probe, details, record):
+    from urllib.parse import quote
+    from fastapi.responses import Response
     from shared.azure_storage import azure_storage_manager
-    catalogue_export = result.get("chat_catalogue_format") == 1
-    if catalogue_export:
+
+    catalogue = result.get("chat_catalogue_format") == 1
+    if catalogue:
         from shared.azure_storage import _StoreFacade
         from shared.storage.router import router
         if (not result.get("backend_id") or not result.get("container")
                 or type(result.get("size_bytes")) is not int or result["size_bytes"] < 0):
-            raise HTTPException(status_code=500, detail="Catalogue export descriptor is incomplete")
+            raise HTTPException(500, "Catalogue export descriptor is incomplete")
         shard = _StoreFacade(router.get_store_by_id(str(result["backend_id"])))
+        candidates = [result["container"]]
     else:
         shard = azure_storage_manager.get_default_shard()
+        if raw:
+            if not result.get("source_container"):
+                raise HTTPException(500, "Export source descriptor is incomplete")
+            candidates = [result["source_container"]]
+        else:
+            candidates = [result.get("container")]
+            if tenant_id:
+                candidates.append(azure_storage_manager.get_container_name(str(tenant_id), "exports"))
+            candidates.append("exports")
 
-    # Raw single-file shortcut — OneDrive export v2 writes output_mode='raw_single'
-    # when exactly one file is exported in ORIGINAL format. Skip ZIP wrapper and
-    # stream the source blob bytes directly with the original Content-Type +
-    # filename so the browser saves it as the user expects.
-    if output_mode == "raw_single":
-        src_container = result.get("source_container")
-        src_blob_path = result.get("source_blob_path")
-        if not src_container or not src_blob_path:
-            raise HTTPException(status_code=500, detail="raw_single job missing source blob info")
-        content_type = result.get("content_type") or "application/octet-stream"
-        original_name = result.get("original_name") or f"export_{job_id}.bin"
-        size_bytes = int(result.get("size_bytes") or 0)
-
-        async def _iter_raw():
-            async for chunk in shard.download_blob_stream(src_container, src_blob_path):
-                yield chunk
-
-        raw_headers = {"Content-Disposition": f'attachment; filename="{original_name}"'}
-        if size_bytes:
-            raw_headers["Content-Length"] = str(size_bytes)
-        return StreamingResponse(_iter_raw(), media_type=content_type, headers=raw_headers)
-
-    blob_path = result.get("blob_path") or result.get("blobPath")
-    if not blob_path:
-        # COMPLETED but no file produced — usually means the export ran
-        # but every group failed (e.g. PST converter unavailable). Surface
-        # the real failure reason from result.skipped_groups so the
-        # frontend can render a meaningful message instead of a generic
-        # 500. Client-friendly status is 422 — the job state is consistent
-        # but there's nothing to download.
-        skipped = result.get("skipped_groups") or []
-        first_err = (skipped[0].get("error") if skipped and isinstance(skipped[0], dict) else None) or ""
-        exported = result.get("exported_count", 0)
-        failed = result.get("failed_count", 0)
-        # Truncate long stack traces to keep the response readable.
-        if len(first_err) > 240:
-            first_err = first_err[:240] + "…"
-        detail = (
-            f"Export produced no file (exported={exported}, failed={failed})"
-            + (f". First error: {first_err}" if first_err else "")
-        )
-        raise HTTPException(status_code=422, detail=detail)
-
-    # Reuse the same shard the workers use so credentials line up.
-    # Container naming mirrors backup-worker / restore-worker:
-    # `backup-exports-{tenant_hash}`. Fallbacks: literal "exports" (legacy) and
-    # Job.result.container (if the worker recorded it explicitly).
-    candidate_containers: list = []
-    if result.get("container"):
-        candidate_containers.append(str(result["container"]))
-    if job.tenant_id and not catalogue_export:
-        candidate_containers.append(azure_storage_manager.get_container_name(str(job.tenant_id), "exports"))
-    if not catalogue_export:
-        candidate_containers.append("exports")
-    # dedupe preserving order
-    seen = set(); _uniq = []
-    for c in candidate_containers:
-        if c and c not in seen:
-            seen.add(c); _uniq.append(c)
-    candidate_containers = _uniq
-
-    # Probe with get_blob_properties instead of download_blob: exports are
-    # routed as whales up to HEAVY_EXPORT_THRESHOLD_BYTES (20 GB), and
-    # materializing the ZIP as one bytes object OOM-killed the pod on
-    # multi-GB downloads. The body is streamed chunk-by-chunk below.
-    found_container = None
-    blob_size = 0
-    last_err: Exception | None = None
-    for cand in candidate_containers:
+    unavailable = False
+    for container in dict.fromkeys(filter(None, candidates)):
         try:
-            props = await shard.get_blob_properties(cand, blob_path)
-            if props is not None:
-                found_container = cand
-                # Encrypted stores report ciphertext length but stream plaintext.
-                blob_size = result["size_bytes"] if catalogue_export else int(props.get("size") or 0)
-                print(f"[JOB_SERVICE] export download: found in container={cand}")
+            props = await shard.head_blob(container, path)
+        except Exception:
+            unavailable = True
+            continue
+        if props is not None:
+            break
+    else:
+        if unavailable:
+            raise HTTPException(503, "Export storage unavailable. Please retry.")
+        raise HTTPException(404, "Export file is unavailable.")
+
+    # Catalogue storage properties include encryption overhead. Raw exports
+    # may have no recorded source size, so fall back to the object metadata.
+    size = int(props["size"])
+    if catalogue or (raw and result.get("size_bytes")):
+        size = int(result["size_bytes"])
+    if size < 0 or (not raw and size == 0):
+        raise HTTPException(502, "Invalid export size.")
+    details["byteSize"] = size
+    media = (result.get("content_type") or "application/octet-stream") if raw else "application/zip"
+    safe = "".join(c if 32 <= ord(c) < 127 and c not in ('"', chr(92)) else "_" for c in filename)
+    disposition = f'attachment; filename="{safe}"'
+    if safe != filename:
+        disposition += "; filename*=UTF-8''" + quote(filename, safe="")
+    headers = {"Content-Disposition": disposition, "Cache-Control": "private, no-store"}
+
+    stream = shard.download_blob_stream(container, path)
+    try:
+        first = b""
+        async for chunk in stream:
+            if chunk:
+                first = chunk
                 break
-        except Exception as exc:
-            last_err = exc
-            print(f"[JOB_SERVICE] container={cand} probe failed: {exc}")
-    if found_container is None:
-        if last_err:
-            raise HTTPException(status_code=500, detail=f"Failed to fetch export blob: {last_err}")
-        raise HTTPException(status_code=404, detail=f"Export blob not found in any of: {candidate_containers}")
+        if not first and size:
+            raise HTTPException(404, "Export file is unavailable.")
+        if len(first) > size:
+            raise HTTPException(502, "Export size mismatch.")
+        if probe:
+            await stream.aclose()
+            return Response(headers=headers, media_type=media)
+        headers["Content-Length"] = str(size)
+        return _ExportResponse(stream, first, size, record, media_type=media, headers=headers)
+    except BaseException:
+        await stream.aclose()
+        raise
 
-    # Prime the stream before sending headers so a blob deleted between
-    # the probe and the download still surfaces as 404, not an empty 200.
-    zip_stream = shard.download_blob_stream(found_container, blob_path)
-    try:
-        first_chunk = await zip_stream.__anext__()
-    except StopAsyncIteration:
-        first_chunk = None
-    if first_chunk is None and blob_size > 0:
-        raise HTTPException(status_code=404, detail=f"Export blob vanished from container {found_container}")
 
-    fname = blob_path.rsplit("/", 1)[-1] or f"export_{job_id}.zip"
+class _ExportResponse(StreamingResponse):
+    """Record success only after the final ASGI send. Never buffer the archive."""
 
-    # Audit: EXPORT_DOWNLOADED — records the user actually pulled the built
-    # zip (distinct from EXPORT_TRIGGERED, which only records the request).
-    # Spec carries the original restoreType + items so the audit trail
-    # matches what was queued earlier.
-    try:
-        import httpx as _httpx
-        spec = job.spec or {}
-        # Both spellings: snake from the triggers, camel from the chat router
-        # and from rows the pre-fix build wrote by merging the raw body.
-        audit_snapshot_ids = spec_scope_ids(spec, "snapshot_ids", "snapshotIds")
-        audit_item_ids = spec_scope_ids(spec, "item_ids", "itemIds")
-        async with _httpx.AsyncClient(timeout=5.0) as _c:
-            await _c.post(f"{settings.AUDIT_SERVICE_URL}/api/v1/audit/log", headers=internal_audit_headers(), json={
-                "action": "EXPORT_DOWNLOADED",
-                "tenant_id": str(job.tenant_id) if job.tenant_id else spec.get("tenantId"),
-                "actor_type": "USER",
-                # The route is authenticated now, so the trail can name who
-                # pulled the bytes. Attribution is the compensating control
-                # for generic export jobs, which carry no owner to enforce.
-                "actor_id": str(user.get("id")) if user.get("id") else None,
-                "actor_email": user.get("email"),
-                "resource_id": str(job.resource_id) if job.resource_id else spec.get("resourceId"),
-                "resource_type": spec.get("resourceType"),
-                "outcome": "SUCCESS",
-                "job_id": str(job.id),
-                "details": {
-                    "blobPath": blob_path,
-                    "filename": fname,
-                    "byteSize": blob_size,
-                    "restoreType": spec.get("restore_type") or spec.get("restoreType") or "EXPORT_ZIP",
-                    "snapshotIds": audit_snapshot_ids,
-                    "itemIds": audit_item_ids,
-                    "itemCount": len(audit_item_ids),
-                },
-            })
-    except Exception:
-        pass
+    def __init__(self, stream, first, size, record, **kwargs):
+        self.stream = stream
+        self.sent = 0
+        self.record = record
 
-    async def _iter_zip():
-        if first_chunk:
-            yield first_chunk
-        async for chunk in zip_stream:
-            yield chunk
+        async def chunks():
+            if first:
+                yield first
+                self.sent += len(first)
+            async for chunk in stream:
+                if self.sent + len(chunk) > size:
+                    raise OSError("Export exceeds declared size")
+                yield chunk
+                self.sent += len(chunk)
+            if self.sent != size:
+                raise OSError("Incomplete export stream")
 
-    zip_headers = {"Content-Disposition": f'attachment; filename="{fname}"'}
-    if blob_size:
-        zip_headers["Content-Length"] = str(blob_size)
-    return StreamingResponse(
-        _iter_zip(),
-        media_type="application/zip",
-        headers=zip_headers,
-    )
+        super().__init__(chunks(), **kwargs)
+
+    async def stream_response(self, send):
+        import anyio
+        reason = "TRANSFER_INTERRUPTED"
+
+        async def forward(message):
+            nonlocal reason
+            try:
+                await send(message)
+            except OSError:
+                reason = "CLIENT_DISCONNECTED"
+                raise
+
+        try:
+            await super().stream_response(forward)
+            reason = None
+        except asyncio.CancelledError:
+            reason = "CLIENT_DISCONNECTED"
+            raise
+        finally:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await self.stream.aclose()
+                finally:
+                    await self.record(reason, self.sent)
 
 
 @app.get("/api/v1/dlq/stats", dependencies=[Depends(require_principal)])
