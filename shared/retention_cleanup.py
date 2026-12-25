@@ -1006,12 +1006,19 @@ async def _delete_snapshots(
             folds.pop(sid, None)
             continue
         await _rehydrate_overlay_dependents(session, sid, pointer_heir=heir, doomed_ids=doomed)
+    stayed = len(doomed) < len(ids)
     ids = [i for i in ids if i in doomed]
     if not ids:
         return 0
-    # After the heirs took their copies: the doomed sparse rows still current move to the next kept point.
-    for sid, (keeper, window) in folds.items():
-        await _fold_sparse_rows(session, sid, keeper, window)
+    # After the heirs took their copies: the doomed sparse rows still current move to the next kept point, which may now
+    # be one that stayed for the pointers at it.
+    if stayed:
+        folds = {sid: await _sparse_fold_target(session, sid, doomed) for sid in folds}
+        if False in folds.values():
+            raise RuntimeError("no kept restore point for sparse rows that had one")
+        folds = {sid: target for sid, target in folds.items() if target}
+    for sid, (keeper, types, _, becomes_full) in sorted(folds.items(), key=lambda fold: fold[1][2], reverse=True):
+        await _fold_sparse_rows(session, sid, keeper, types, becomes_full)
     # Both deletes are scoped to the SAME re-qualified set: deleting the
     # items of a row we then decline to delete would leave a surviving
     # snapshot with no inventory — worse than either outcome.
@@ -1027,84 +1034,120 @@ async def _delete_snapshots(
     return result.rowcount or 0
 
 
-# Item types captured as deltas: a snapshot holds only what changed, and Recovery and restore rebuild a restore
-# point by unioning every earlier snapshot of the resource (snapshot-service _resolve_sibling_snapshot_ids,
-# restore-worker fetch_snapshot_items), newest row per external_id winning. These are the types for which that
-# union is the only copy of an unchanged item: OneDrive (snapshot-service ONEDRIVE_ITEM_TYPES), SharePoint library
-# files (the 'FILE' leg of _SP_SITE_ROW_IDS; list rows and SHAREPOINT_FILE come from the point itself), calendar
-# and contacts (CONTACT_ITEM_TYPES). Everything else is re-captured whole every run (mail/archive overlays, chat
-# catalogue, SharePoint lists), so its doomed rows have a newer complete copy and are not folded.
-SPARSE_ITEM_TYPES = ("FILE", "ONEDRIVE_FILE", "FILE_VERSION", "CALENDAR_EVENT", "USER_CONTACT", "CONTACT")
+# How a backup stores each item type. Recovery and restore read a restore point as the union of every earlier backup of the
+# resource, the newest row of each (type, id) winning, unless the backup has a complete inventory of its own.
+#
+# SPARSE: a run stores only what is new or changed, behind a cursor, and never reads the rest again. A deleted backup hands
+# these on to the next kept one, or they are gone for good.
+SPARSE_ITEM_TYPES = (
+    "FILE", "ONEDRIVE_FILE", "FILE_VERSION",                                            # drive delta
+    "CALENDAR_EVENT", "EVENT_ATTACHMENT", "USER_CONTACT", "CONTACT",                    # calendar and contacts delta
+    "GROUP_MAILBOX_THREAD", "GROUP_MAILBOX_POST", "GROUP_MAILBOX_ATTACHMENT",           # group_mailbox_watermark
+    "TEAMS_MESSAGE", "TEAMS_MESSAGE_REPLY",                                             # channel_modified_since
+    # Pictures of channel messages too, and what the older chat writer stored. A chat of the catalogue (chat_inventory_format)
+    # has its whole inventory in each backup: it hands nothing on and is given nothing.
+    "TEAMS_CHAT_MESSAGE", "CHAT_ATTACHMENT", "CHAT_HOSTED_CONTENT",
+    # Changes since the last FULL backup of the workspace, which a kept one takes the place of (_fold_sparse_rows).
+    "POWER_BI_WORKSPACE", "POWER_BI_PERMISSIONS", "POWER_BI_REPORT", "POWER_BI_PAGINATED_REPORT", "POWER_BI_DASHBOARD",
+    "POWER_BI_TILE", "POWER_BI_SEMANTIC_MODEL", "POWER_BI_DATASOURCE", "POWER_BI_REFRESH_SCHEDULE", "POWER_BI_DATAFLOW",
+    "POWER_BI_LINEAGE",
+)
+# Whole in every backup, but written as the difference to a base or as a pointer: _rehydrate_* hand these on.
+OVERLAY_ITEM_TYPES = (
+    "EMAIL", "EMAIL_ATTACHMENT", "ARCHIVE_ITEM", "ARCHIVE_ATTACHMENT",
+    "SHAREPOINT_LIST", "SHAREPOINT_LIST_ITEM", "SHAREPOINT_FILE", "SHAREPOINT_FOLDER",
+)
+# Read whole by every run. A row only the deleted backup has is gone at Microsoft and must not come back.
+WHOLE_ITEM_TYPES = (
+    "USER_PROFILE", "USER_MANAGER", "USER_DIRECT_REPORT", "USER_GROUP_MEMBERSHIP", "GROUP_PROFILE", "GROUP_MEMBER",
+    "GROUP_OWNER", "APP_REGISTRATION", "SERVICE_PRINCIPAL", "DEVICE", "TEAMS_CHANNEL_INFO",
+    "ENTRA_DIR_USER", "ENTRA_DIR_GROUP", "ENTRA_DIR_ROLE", "ENTRA_DIR_SECURITY", "ENTRA_DIR_AUDIT",
+    "ENTRA_DIR_APPLICATION", "ENTRA_DIR_INTUNE", "ENTRA_DIR_ADMIN_UNIT", "CONDITIONAL_ACCESS_POLICY",
+    "BITLOCKER_RECOVERY_KEY",
+    "PLANNER_PLAN", "PLANNER_BUCKET", "PLANNER_TASK", "PLANNER_TASK_DETAILS",
+    "TODO_LIST", "TODO_TASK", "TODO_TASK_CHECKLIST", "TODO_TASK_LINKED",
+    "ONENOTE_NOTEBOOK", "ONENOTE_SECTION", "ONENOTE_PAGE", "ONENOTE_PAGE_CONTENT", "ONENOTE_RESOURCE",
+    "POWER_APP_DEFINITION", "POWER_APP_PACKAGE", "POWER_FLOW_DEFINITION", "POWER_FLOW_CONNECTIONS", "POWER_FLOW_PACKAGE",
+    "POWER_DLP_POLICY", "COPILOT", "RESOURCE_GROUP", "DYNAMIC_GROUP",
+    "AZURE_VM_CONFIG", "AZURE_VM_DISK", "AZURE_VM_VOLUME", "AZURE_VM_NIC", "AZURE_VM_PUBLIC_IP",
+    "AZURE_DB_CONFIG", "AZURE_DB_DATABASE", "AZURE_DB_SCHEMA_FILE", "AZURE_DB_TABLE",
+)
+# A type in none of the three is handed on: an item too many can be seen, a lost one cannot be read again.
+_NOT_HANDED_ON = frozenset(OVERLAY_ITEM_TYPES + WHOLE_ITEM_TYPES)
 # Statuses the union leaves out (_resolve_sibling_snapshot_ids).
 _NOT_IN_UNION = ("FAILED", "PENDING_DELETION")
-FOLD_BATCH = 5000
 
 
 async def _sparse_fold_target(session: AsyncSession, sid, doomed: Set[uuid.UUID]):
-    """Where a doomed snapshot's sparse rows must go: ``(keeper, window)``, None when it holds none the union
-    reads, or False when no later restore point survives to take them (the snapshot must then be kept).
+    """Where a doomed snapshot's sparse rows must go: ``(keeper, types, created_at, becomes_full)``, None when no kept
+    restore point reads any of its rows, or False when they have no place yet (the snapshot must then be kept).
 
-    keeper = the next surviving snapshot of the resource in the union; window = every union snapshot after the
-    doomed one up to the keeper, doomed or not — a row there supersedes the doomed row."""
-    row = (await session.execute(text(
-        "SELECT d.resource_id, d.created_at FROM snapshots d WHERE d.id = CAST(:d AS uuid) "
-        "AND d.status::text <> ALL(CAST(:out AS text[])) AND EXISTS (SELECT 1 FROM snapshot_items si "
-        "WHERE si.snapshot_id = d.id AND si.item_type = ANY(CAST(:types AS text[])))"),
-        {"d": str(sid), "out": list(_NOT_IN_UNION), "types": list(SPARSE_ITEM_TYPES)})).first()
-    if row is None:
+    keeper = the next surviving snapshot of the resource in the union. ``becomes_full``: the doomed one is the FULL
+    backup the later ones of a Power BI workspace count from."""
+    from shared.snapshot_reuse import resource_item_types
+    types = sorted(await resource_item_types(session, [sid]) - _NOT_HANDED_ON)
+    row = types and (await session.execute(text(
+        "SELECT d.resource_id, d.created_at, d.type::text AS type FROM snapshots d WHERE d.id = CAST(:d AS uuid) "
+        "AND d.status::text <> ALL(CAST(:out AS text[])) AND d.extra_data->>'chat_inventory_format' IS DISTINCT FROM '1'"),
+        {"d": str(sid), "out": list(_NOT_IN_UNION)})).first()
+    if not row:
         return None
-    keeper = (await session.execute(text(
-        f"SELECT id, created_at, status::text AS status, {_dependent_busy_sql('k')} AS busy "
+    later = {"r": row.resource_id, "t": row.created_at, "doomed": [str(x) for x in doomed], "out": list(_NOT_IN_UNION)}
+    keepers = (await session.execute(text(
+        "SELECT DISTINCT ON (catalogue) * FROM ("
+        f"SELECT id, created_at, status::text AS status, {_dependent_busy_sql('k')} AS busy, "
+        "COALESCE(extra_data->>'chat_inventory_format' = '1', false) AS catalogue "
         "FROM snapshots k WHERE resource_id = :r AND created_at > :t "
-        "AND id <> ALL(CAST(:doomed AS uuid[])) AND status::text <> ALL(CAST(:out AS text[])) "
-        "ORDER BY created_at, id LIMIT 1"),
-        {"r": row.resource_id, "t": row.created_at, "doomed": [str(x) for x in doomed],
-         "out": list(_NOT_IN_UNION)})).first()
-    if keeper is None or keeper.busy or keeper.status not in ("COMPLETED", "PARTIAL"):
+        "AND id <> ALL(CAST(:doomed AS uuid[])) AND status::text <> ALL(CAST(:out AS text[]))) k "
+        "ORDER BY catalogue, created_at, id"), later)).all()
+    if keepers and keepers[0].catalogue:
+        return None     # only backups with an inventory of their own come after it
+    if not keepers or keepers[0].busy or keepers[0].status not in ("COMPLETED", "PARTIAL"):
         return False
-    window = (await session.execute(text(
-        "SELECT id FROM snapshots WHERE resource_id = :r AND created_at > :t AND created_at <= :k "
-        "AND status::text <> ALL(CAST(:out AS text[]))"),
-        {"r": row.resource_id, "t": row.created_at, "k": keeper.created_at, "out": list(_NOT_IN_UNION)})).scalars().all()
-    return keeper.id, [str(w) for w in window]
+    keeper, becomes_full = keepers[0], False
+    if any(t.startswith("POWER_BI_") for t in types):
+        full, running = (await session.execute(text(
+            "SELECT COALESCE(bool_or(type::text = 'FULL' AND created_at <= :k AND status::text IN ('COMPLETED', 'PARTIAL')), false), "
+            "COALESCE(bool_or(status::text <> ALL(CAST(:terminal AS text[]))), false) "
+            "FROM snapshots WHERE resource_id = :r AND created_at > :t"),
+            {"r": row.resource_id, "t": row.created_at, "k": keeper.created_at, "terminal": sorted(_TERMINAL_STATUSES)})).one()
+        if full:
+            return None     # the keeper is one, or counts from one: neither reads what was before
+        becomes_full = row.type == SnapshotType.FULL.value
+        if becomes_full and running:
+            return False    # that run names its FULL backup when it ends
+    return keeper.id, types, row.created_at, becomes_full
 
 
-async def _fold_sparse_rows(session: AsyncSession, sid, keeper, window) -> None:
-    """Move every sparse row of ``sid`` that no snapshot in ``window`` supersedes (same external_id, the union's
-    key) into ``keeper``; drop the superseded ones. Moving keeps the row, its capture time and its blob reference,
-    so the keeper reads exactly as before and blob GC still sees the path referenced. Tombstones move too: a
-    later deletion stays deleted. Each batch shrinks ``sid``, so the cost is O(sparse rows in sid), one
-    (snapshot_id, external_id) index probe per window snapshot per row."""
-    moved_rows = moved_bytes = 0
-    while True:
-        seen, moved, size = (await session.execute(text("""
-            WITH batch AS (
-                SELECT id FROM snapshot_items
-                 WHERE snapshot_id = CAST(:d AS uuid) AND item_type = ANY(CAST(:types AS text[]))
-                 LIMIT :n),
-            moved AS (
-                UPDATE snapshot_items si SET snapshot_id = CAST(:k AS uuid) FROM batch b
-                 WHERE si.id = b.id AND NOT EXISTS (
-                       SELECT 1 FROM snapshot_items l
-                        WHERE l.snapshot_id = ANY(CAST(:window AS uuid[])) AND l.external_id = si.external_id)
-                RETURNING si.id, si.content_size),
-            dropped AS (
-                DELETE FROM snapshot_items si USING batch b
-                 WHERE si.id = b.id AND NOT EXISTS (SELECT 1 FROM moved m WHERE m.id = si.id) RETURNING 1)
-            SELECT (SELECT count(*) FROM batch), (SELECT count(*) FROM moved),
-                   (SELECT COALESCE(sum(content_size), 0) FROM moved)
-        """), {"d": str(sid), "k": str(keeper), "window": window, "types": list(SPARSE_ITEM_TYPES),
-               "n": FOLD_BATCH})).one()
-        moved_rows, moved_bytes = moved_rows + moved, moved_bytes + int(size)
-        if seen < FOLD_BATCH:
-            break
-    if moved_rows:
+async def _fold_sparse_rows(session: AsyncSession, sid, keeper, types, becomes_full=False) -> None:
+    """Move every row of ``sid`` of these ``types`` into ``keeper``, but for those it has a newer version or a deletion of.
+    Newest doomed snapshot first, so ``keeper`` holds what those in between had. Moving keeps the row, its capture time
+    and its blob reference, so the keeper reads exactly as before and blob GC still sees the path referenced. Tombstones
+    move too: a later deletion stays deleted. One statement, one probe of the unique key per row (ids as subselects,
+    see shared/mail_overlay.py _OWNED)."""
+    moved, size = (await session.execute(text("""
+        WITH moved AS (
+            UPDATE snapshot_items si SET snapshot_id = (SELECT CAST(:k AS uuid))
+             WHERE si.snapshot_id = (SELECT CAST(:d AS uuid)) AND si.item_type = ANY(CAST(:types AS text[]))
+               AND NOT EXISTS (SELECT 1 FROM snapshot_items l WHERE l.snapshot_id = (SELECT CAST(:k AS uuid))
+                               AND l.external_id = si.external_id AND l.item_type = si.item_type OFFSET 0)
+            RETURNING si.content_size)
+        SELECT count(*), COALESCE(sum(content_size), 0) FROM moved
+    """), {"d": str(sid), "k": str(keeper), "types": types})).one()
+    if moved:
         await session.execute(text(
             "UPDATE snapshots SET item_count = COALESCE(item_count, 0) + :n, "
             "bytes_total = COALESCE(bytes_total, 0) + :b WHERE id = CAST(:k AS uuid)"),
-            {"n": moved_rows, "b": moved_bytes, "k": str(keeper)})
+            {"n": moved, "b": int(size), "k": str(keeper)})
+    if becomes_full:    # the keeper has everything the deleted FULL backup had: the later ones count from it now
+        await session.execute(text(
+            "UPDATE snapshots SET type = CASE WHEN id = CAST(:k AS uuid) THEN 'FULL' ELSE type END, "
+            "extra_data = (COALESCE(extra_data::jsonb, '{}') || jsonb_build_object('base_full_snapshot_id', CAST(:k AS text)))::json "
+            "WHERE resource_id = (SELECT resource_id FROM snapshots WHERE id = CAST(:k AS uuid)) "
+            "AND (id = CAST(:k AS uuid) OR extra_data->>'base_full_snapshot_id' = :d) AND id <> CAST(:d AS uuid)"),
+            {"k": str(keeper), "d": str(sid)})
     logger.info("[retention] folded %d sparse row(s) of doomed snapshot=%s into kept snapshot=%s",
-                moved_rows, sid, keeper)
+                moved, sid, keeper)
 
 
 async def _rehydrate_reuse_heir(
