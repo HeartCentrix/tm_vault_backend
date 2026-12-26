@@ -142,6 +142,38 @@ async def test_the_chat_backup_records_true_counts_and_names_per_reason(store, s
     assert {r["reason"]: r["examples"] for r in zz["reasons"]} == {"external_reference": ["web-zz"], "not_found": ["gone.docx"]}
 
 
+async def test_pictures_microsoft_no_longer_has_are_named_in_the_run(store, source_adapter):
+    """Dev tenant 2026-12-26: 333 pictures inside the messages of one chat were shown as "without a stored reason"."""
+    from contextlib import asynccontextmanager
+    from shared.chat_capture_graph import ChatGraphError
+    source = source_adapter.source
+
+    async def hosted(chat_id, message_id):
+        for n in range(3):
+            yield {"id": f"image-{n}", "contentType": "image/png"}
+
+    @asynccontextmanager
+    async def gone(*_):
+        error = ChatGraphError("Graph capture hosted_content failed with HTTP 404", status_code=404)
+        error.code = "NotFound"
+        raise error
+        yield
+    source.iter_hosted_contents, source.open_hosted = hosted, gone
+    source.messages["chat-alpha"][0]["body"] = {"contentType": "html", "content": '<img src="https://graph.microsoft.com/v1.0/chats/'
+                                                'chat-alpha/messages/message-alpha/hostedContents/image-0/$value">'}
+    scope = await legacy_scope(store)
+    result = await source_adapter.run(scope)
+    assert result["outcome"] == "complete", result
+    async with store.factory() as db:
+        extra = await db.scalar(text("SELECT extra_data FROM snapshots WHERE id=:s"), {"s": scope.snapshot_id})
+        issue = await db.scalar(text(f"SELECT {SNAPSHOT_ISSUE_SQL} FROM (SELECT 'COMPLETED' AS status, extra_data FROM snapshots WHERE id=:s) ps"),
+                                {"s": scope.snapshot_id})
+    assert left_out_counts("COMPLETED", extra) == {"microsoft|file|picture_gone": 3}
+    (reason,) = snapshot_issue_details(issue, None)["chatSourceExclusions"]["reasons"]
+    assert (reason["reason"], reason["side"], reason["httpStatus"], reason["files"]) == ("picture_gone", "microsoft", 404, 3)
+    assert reason["text"] == "The message still names this picture or recording, but Microsoft no longer has it."
+
+
 def _settled(extra):
     """As the worker stores it when the run settles."""
     return {**extra, "exclusions": left_out_counts("COMPLETED", extra)}

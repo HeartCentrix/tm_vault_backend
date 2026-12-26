@@ -8,6 +8,7 @@ from sqlalchemy import delete, func, select
 
 from test_chat_capture_postgres import VIDEO, adapters, message, run_capture, store
 from test_chat_catalogue_reads import snapshot_api
+from shared.chat_capture_graph import ChatGraphError
 from shared.models import Snapshot, SnapshotItem
 
 pytestmark = pytest.mark.integration
@@ -166,7 +167,6 @@ async def test_refreshed_attachment_url_on_overlapping_page_is_verified_without_
 
 
 def _hosted_unavailable(adapters, status):
-    from shared.chat_capture_graph import ChatGraphError
 
     @asynccontextmanager
     async def unavailable(*args):
@@ -196,6 +196,69 @@ async def test_hosted_content_microsoft_cannot_serve_is_recorded_not_partial(sto
     lines = [record.getMessage() for record in caplog.records if record.name == 'shared.chat_capture']
     failures = [value for value in lines if value.startswith('chat_capture_failure')]
     assert len(failures) == 1 and f'status={status}' in failures[0]  # pass 2 does not refetch it
+
+
+def _gone(status=404, code='NotFound'):
+    error = ChatGraphError(f'Graph capture hosted_content failed with HTTP {status}', status_code=status)
+    error.code = code
+    return error
+
+
+async def _pictures(store):
+    """{picture id: its stored reasons, one per version}"""
+    from shared.chat_catalogue_identity import SOURCE_EXCLUSION_FIELD
+    from shared.models import ChatItemVersion
+    async with store.factory() as session:
+        rows = (await session.scalars(select(ChatItemVersion).where(ChatItemVersion.item_type == 'CHAT_HOSTED_CONTENT')
+                                      .order_by(ChatItemVersion.created_at))).all()
+    found = {}
+    for row in rows:
+        assert row.object_id is None and row.payload['chat_catalogue_source_unavailable'] is True
+        found.setdefault(row.graph_id, []).append(row.payload.get(SOURCE_EXCLUSION_FIELD))
+    return found
+
+
+@pytest.mark.parametrize('hosted_id, error, reason', [
+    ('image', _gone(), {'reason': 'picture_gone', 'http_status': 404, 'code': 'NotFound'}),
+    ('image', _gone(410, None), {'reason': 'picture_gone', 'http_status': 410, 'code': None}),
+    ('image', _gone(423), None), (VIDEO, _gone(500), None)])   # no proof that it is gone: recorded as before
+async def test_a_picture_microsoft_no_longer_has_is_recorded_with_the_reason(store, adapters, hosted_id, error, reason):
+    """Dev tenant 2026-12-26: 333 pictures of one chat answered 404 and were counted "unclassified, without a stored reason"."""
+    adapters.source.messages = [message(hosted=True, hosted_id=hosted_id)]
+    adapters.source.hosted_error = error
+    _, result = await run_capture(store, adapters)
+    assert result.outcome == 'complete' and await _pictures(store) == {hosted_id: [reason]}
+
+
+@pytest.mark.parametrize('hosted_id', ['image', VIDEO])
+async def test_a_picture_that_stays_gone_does_not_change_its_chat(store, adapters, hosted_id):
+    """Microsoft words the answer differently from day to day; the record of the first answer stands."""
+    adapters.source.messages = [message(hosted=True, hosted_id=hosted_id)]
+    adapters.source.hosted_error = _gone()
+    _, first = await run_capture(store, adapters)
+    adapters.source.hosted_error = _gone(410, 'ItemNotFound')
+    _, again = await run_capture(store, adapters)
+    assert again.outcome == 'complete' and again.reused and again.inventory_id == first.inventory_id
+    assert await _pictures(store) == {hosted_id: [{'reason': 'picture_gone', 'http_status': 404, 'code': 'NotFound'}]}
+
+
+async def test_a_picture_an_older_build_recorded_without_a_reason_keeps_its_record(store, adapters, monkeypatch):
+    """After the upgrade its chat must not count as changed; only a picture that is new to the backup gets the reason."""
+    record = adapters.capture.ChatObservationLedger.record_binary_failure
+    adapters.source.messages = [message(hosted=True)]
+    adapters.source.hosted_error = _gone()
+    with monkeypatch.context() as older_build:
+        older_build.setattr(adapters.capture.ChatObservationLedger, 'record_binary_failure',
+                            lambda self, *args: record(self, *args[:7]))
+        _, first = await run_capture(store, adapters)
+    assert await _pictures(store) == {'image': [None]}
+    _, again = await run_capture(store, adapters)
+    assert again.outcome == 'complete' and again.reused and again.inventory_id == first.inventory_id
+    assert await _pictures(store) == {'image': [None]}
+    adapters.source.messages.append(dict(message(hosted=True, hosted_id='newer'), id='other'))
+    _, grown = await run_capture(store, adapters)
+    assert grown.outcome == 'complete' and not grown.reused
+    assert await _pictures(store) == {'image': [None], 'newer': [{'reason': 'picture_gone', 'http_status': 404, 'code': 'NotFound'}]}
 
 
 async def test_hosted_content_permission_denial_stays_partial(store, adapters):

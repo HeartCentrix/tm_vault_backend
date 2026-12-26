@@ -44,6 +44,7 @@ def test_every_reason_the_code_can_write_has_a_side_and_a_label():
     ("export_item_error:ItemNotFound", None, None, MICROSOFT),
     ("onedrive_locked", 423, "notAllowed", TENANT), ("onedrive_owner_left", 423, None, TENANT), ("site_locked", 423, None, TENANT),
     ("loop_component", 403, "accessDenied", TENANT), ("loop_kept", 403, "accessDenied", TENANT), ("no_mailbox", 404, "MailboxNotEnabledForRESTAPI", TENANT),
+    ("picture_gone", 404, "NotFound", MICROSOFT), ("picture_gone", 410, None, MICROSOFT),
     ("sharepoint_page", 400, "invalidRequest", NONE), ("external_reference", None, None, NONE), ("not_found", 404, "itemNotFound", NONE),
     ("teams_compliance_copies", None, None, NONE), ("source_gone_404", None, None, NONE), ("link_kept", None, None, NONE),
     ("group_attachments_left", None, None, BACKUP), ("upload_failed", None, None, BACKUP), ("chat_incomplete", None, None, BACKUP),
@@ -55,7 +56,7 @@ def test_sides(key, status, code, side):
 
 
 @pytest.mark.parametrize("key", ["repeated_refusal", "app_content_denied", "onedrive_locked", "loop_component", "no_mailbox",
-                                 "archive_folder_gone", "group_attachment_refused", "not_found"])
+                                 "archive_folder_gone", "group_attachment_refused", "not_found", "picture_gone"])
 def test_nobody_is_blamed_without_microsofts_answer(key):
     assert exclusion_side(key) == UNCLASSIFIED
     assert exclusion_side(key, 400, "invalidRequest") == UNCLASSIFIED   # a request Microsoft calls malformed may be ours
