@@ -20,6 +20,9 @@ from uuid import uuid4
 from shared.provider_read import ProviderReadError
 
 _SPECIAL = re.compile(rb'["\\]')
+_NOT_BASE64 = re.compile(rb'[^A-Za-z0-9+/=]')
+# An error object right behind base64 data. One in its proper place follows '[', ',' or ':'.
+_ERROR_IN_DATA = re.compile(rb'["A-Za-z0-9+/=]\{\s*"error"\s*:\s*\{\s*"code"\s*:\s*"([A-Za-z0-9_.]{1,128})"')
 
 
 @dataclass(frozen=True)
@@ -48,6 +51,7 @@ class ExportSpoolDecoder:
         self.records, self.marker = {}, None
         self.size, self.padded, self.closed = 0, False, False
         self.peak_buffer_bytes = 0
+        self.received, self.chunk, self.byte = 0, b'', None
         self._space_check = 0
 
     def __enter__(self):
@@ -62,10 +66,22 @@ class ExportSpoolDecoder:
             self.file = None
         self.closed = True
 
+    def where(self):
+        """Where the reading stopped, for the log: counts, the first byte that is no base64, and the code of an error
+        that Microsoft wrote in the middle of the data. Never content."""
+        code = _ERROR_IN_DATA.search(self.chunk)
+        return {'received': self.received, 'item': len(self.records) + (self.in_string and self.data_string),
+                'item_bytes': self.size, 'byte': self.byte, 'error_code': code and code.group(1).decode()}
+
     def _metadata(self, data):
         if len(self.envelope) + len(data) > self.metadata_limit:
             raise ProviderReadError('archive_export_metadata_limit')
         self.envelope.extend(data)
+
+    def _invalid(self, block):
+        wrong = _NOT_BASE64.search(block)
+        self.byte = wrong and f'0x{wrong.group()[0]:02x}'
+        return ProviderReadError('archive_export_invalid_base64')
 
     def _data(self, data):
         if not data:
@@ -81,11 +97,11 @@ class ExportSpoolDecoder:
         try:
             decoded = base64.b64decode(block[:end], validate=True)
         except (ValueError, binascii.Error):
-            raise ProviderReadError('archive_export_invalid_base64') from None
+            raise self._invalid(block) from None
         if b'=' in block[:end]:
             self.padded = True
             if self.pending:
-                raise ProviderReadError('archive_export_invalid_base64')
+                raise self._invalid(self.pending)
         # Preserve working space; no content-size cap is imposed. Concurrency
         # is bounded by the owning export pool, and each write is one chunk.
         if self.size >= self._space_check:
@@ -109,6 +125,7 @@ class ExportSpoolDecoder:
     def feed(self, chunk):
         if self.closed:
             raise ProviderReadError('archive_export_decoder_closed')
+        self.received, self.chunk = self.received + len(chunk), chunk
         # An adversarial caller cannot cause a second whole-response allocation.
         for start in range(0, len(chunk), 65536):
             self._feed(chunk[start:start+65536])
@@ -167,7 +184,7 @@ class ExportSpoolDecoder:
                 continue
             if self.data_string:
                 if self.pending:
-                    raise ProviderReadError('archive_export_invalid_base64')
+                    raise self._invalid(self.pending)
                 self.file.close()
                 self.file = None
                 self.records[self.marker] = SpooledArchiveData(

@@ -1058,7 +1058,7 @@ class PstExportOrchestrator:
 
                 if item.item_type not in self.include_types:
                     continue
-                # Un-enriched archive rows (staging could not convert them) have no Graph
+                # Archive rows that could not be converted have no Graph
                 # JSON: count them failed, as EML/MBOX do, never crash the writer on the blob.
                 if not _archive_pst_exportable(item):
                     failed_counts["ARCHIVE_ITEM"] += 1

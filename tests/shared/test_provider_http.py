@@ -269,7 +269,9 @@ def test_nested_readers_cannot_relax_the_callers_byte_ceiling():
 
 
 async def test_preauthenticated_archive_import_is_metered_without_auth_or_replay(monkeypatch):
-    from shared.archive_export import post_json_no_auth
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'workers' / 'restore-worker'))
+    from archive_restore import post_json_no_auth
     from shared.graph_rate_limiter import graph_rate_limiter
     limiter, sent = Limiter(), []
     monkeypatch.setenv('PROVIDER_SCOPED_ADMISSION_ENABLED', 'true')

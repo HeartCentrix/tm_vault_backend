@@ -341,7 +341,6 @@ this release". You need to set only `PROVIDER_SCOPED_ADMISSION_ENABLED`. Watch t
 | `GRAPH_WRITE_MAX_WAIT_S` | `900` | Longest single throttle wait a write accepts (15 minutes). A longer wait fails that item instead of holding the job. Leave as is. |
 | `RESTORE_THROTTLE_PASSES` | `5` | A restore makes up to this many passes over the items that stayed throttled, each pass only over what is still missing. Items still throttled after the last pass are listed and the job ends PARTIAL. |
 | `RESTORE_THROTTLE_WAIT_S` / `RESTORE_THROTTLE_MAX_WAIT_S` | `60` / `900` | Wait before the next restore pass, when Microsoft does not say how long; and the longest wait between passes. A cancelled job stops waiting within 15 seconds. |
-| `ARCHIVE_ENRICH_COOLDOWN_RESUMES` / `ARCHIVE_ENRICH_MAX_WAIT_S` | `20` / `900` | Archive preview and archive export conversion: when Microsoft asks to slow down, the work pauses and resumes where it stopped (never from the start), up to this many times, each wait at most 15 minutes. |
 | `MAIL_CREATE_UNCONFIRMED_RESENDS` / `ARCHIVE_IMPORT_UNCONFIRMED_RESENDS` | `2` / `2` | A mail or archive restore item whose create got a server error or timeout is looked up in the target folder first; only if it is not there is it sent again, up to this many times. Leave as is. |
 | `RESTORE_URGENT_PREFETCH` / `RESTORE_NORMAL_PREFETCH` / `RESTORE_LOW_PREFETCH` / `RESTORE_HEAVY_PREFETCH` | `4` / `4` / `2` / `1` | How many restores and downloads each restore-worker pod runs at once per queue (up to 11 in all), so a small job no longer waits behind a long one. Downloads are still limited by `MAX_CONCURRENT_EXPORTS_PER_WORKER`. Lower these if the restore-worker pod nears its memory limit. |
 | `ONEDRIVE_BACKUP_FILE_CONCURRENCY` / `PROVIDER_RESIDENT_BYTES` | `16` (TM configmap: `8`) / `536870912` (512 MiB) | OneDrive backup speed. A file under ~8 MiB reserves only its own size from the worker's download memory budget (`PROVIDER_RESIDENT_BYTES`), so up to `ONEDRIVE_BACKUP_FILE_CONCURRENCY` small files download at once per OneDrive backup. A file of ~8 MiB or more reserves ~80 MiB, so the 512 MiB default downloads about 6 such files at once per worker pod (128 MiB allowed only one). Measured on a real tenant, 40 medium files: 128 MiB took 150 s with a 219 MiB worker peak; 512 MiB took 40 s with a 373 MiB peak. The value can be raised for more parallel large-file downloads (e.g. `1073741824` = 1 GiB ≈ 12 at once) or lowered (e.g. `134217728` = 128 MiB, the old default) to leave more pod memory for other work. It is a hard cap on download buffers, not an allocation; stay well inside the pod's 8Gi limit and watch pod memory after changing either value. |
@@ -510,14 +509,18 @@ finds nothing, and SharePoint list restore notes every link, tag and people colu
   Microsoft refused or SharePoint columns that could not be written. Items it could not restore make
   the job PARTIAL; run the restore again for them.
 - Run large restores into Microsoft 365 outside the backup window (C5).
-- **Archive preview (`enrichment-worker`, new in this release).** Archive items are backed up as exact
-  copies that the browser cannot show. When someone opens a user's archive in TM Vault, this worker
-  makes previews: it imports each item into a temporary folder in that user's primary mailbox, reads
-  it back, saves the preview and deletes the temporary copy. It does this only when an archive is
-  opened (`ENRICH_BULK_ENABLED: "false"`); set `"true"` to also prepare every user's archive in the
-  background (more Exchange load). Backup, restore and export never wait on it.
-  - **Upgrade:** earlier builds queued preview requests that nothing consumed. Before applying
-    `50-workers.yaml`, clear them so the new worker does not work through that backlog:
-    `kubectl -n itops exec deploy/tmvault-rabbitmq -- rabbitmqctl purge_queue enrich.priority`.
+- **Archive preview (`enrichment-worker`).** Archive items are backed up as exact copies that the browser
+  cannot show. When someone opens a user's archive in TM Vault, this worker reads the stored copies and saves
+  previews of them: the opened page first, then the rest. It has no Microsoft access and never writes to a
+  mailbox; items of earlier backups are converted the same way. An item it cannot read has no preview and is
+  listed as failed in an export; its exact copy stays and can be restored. Backup, restore and export never
+  wait on it.
+  - **Upgrade:** earlier builds made previews by copying archive items through a temporary folder
+    `_TMvault_enrich_...` of the user's own mailbox. Update `enrichment-worker` first, or keep it at 0 replicas
+    until all pods are new: an old worker still works the old way. What such a worker left in Recoverable Items
+    is recognised and not backed up as mail; Exchange removes it after its retention time.
+  - **Rollback:** previews made by this version stay readable. Keep `enrichment-worker` at 0 replicas and
+    `ENRICH_BULK_ENABLED: "false"` in the earlier version, or it copies archive items through mailboxes again.
+    Exports from an archive do so too in the earlier version, for items without a preview.
   - **Turn previews off:** `ARCHIVE_ENRICH_NUDGE_ENABLED: "false"` in the ConfigMap and scale
     `enrichment-worker` to 0. Backup, restore and export are unaffected.

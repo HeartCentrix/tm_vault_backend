@@ -96,6 +96,9 @@ async def go(store, monkeypatch, worker_module, source, recoverable=True, build=
     async def run(store, patch, source):
         async def export(graph, url, ids, **_):
             source.exported += ids
+            if len(ids) > getattr(source, 'answers_whole', 20):
+                from shared.archive_provider import BrokenExport
+                raise BrokenExport('archive_export_invalid_base64')
             return {'value': [{'itemId': i, 'error': {'code': item_errors[i]}} if i in item_errors else
                               {'itemId': i, 'changeKey': getattr(source, 'keys', {}).get(i, 'a'), 'data': 'YWJj'} for i in ids]}
 
@@ -215,6 +218,13 @@ async def test_the_archive_itself_is_read_and_stored_first(store, monkeypatch, w
     b = await go(store, monkeypatch, worker_module, source, conf=conf)
     assert b.status == 'COMPLETED' and len(b.stored) == 6 + 204
     assert questions and min(questions) == 6 and [i[:2] for i in source.exported[:6]] == ['i.'] * 6
+
+
+async def test_an_answer_that_breaks_off_costs_no_item_of_the_tree(store, monkeypatch, worker_module):
+    source = Dumpster(recoverable=many(7))
+    source.answers_whole = 2
+    b = await go(store, monkeypatch, worker_module, source)
+    assert (b.status, b.gaps, len(dumped(b.stored))) == ('COMPLETED', [], 9)
 
 
 async def test_a_policy_without_recoverable_items_asks_for_none(store, monkeypatch, worker_module):

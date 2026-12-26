@@ -3002,9 +3002,9 @@ async def _serve_archive_items(db: AsyncSession, snapshot_id: str, page: int = 1
                                size: int = 500, folder: Optional[str] = None,
                                search: Optional[str] = None, category: Optional[str] = None):
     """Exchange Online Archive items for the browse tab. Archive items are
-    backed up as OPAQUE MAPI blobs (unparseable), so subject/body/from only
-    exist once the ENRICHMENT service has staged them (extra_data.raw +
-    enrich_status='enriched'). Un-enriched rows return their friendly kind
+    backed up as OPAQUE MAPI blobs, so subject/body/from only
+    exist once the enrichment-worker has read them (extra_data.raw +
+    enrich_status='enriched'; 'failed': it cannot be read, no preview). Un-enriched rows return their friendly kind
     ("Email"/"Contact"/…) + enrich_status so the UI shows a "processing" pill;
     enriched rows render through the same EmailPreview as primary mail.
 

@@ -1,11 +1,8 @@
-"""nudge_enrichment (shared/archive_enrichment.py) — the SINGLE on-demand
-enrichment nudge shared by browse (snapshot-service) and export (restore-worker).
+"""nudge_enrichment (shared/archive_enrichment.py): what browsing an archive asks the enrichment-worker for.
 
-Given a page/selection of SnapshotItems, publish ``enrich.priority`` exactly once
-per DISTINCT resource that still has un-enriched ARCHIVE_ITEM rows, so the rows an
-EML/MBOX/PST export would otherwise silently skip actually get enriched and a
-re-export succeeds. Read-only over the DB, idempotent, and MUST never raise — a
-nudge failure must not break a browse or an export. DI-shaped: the publisher is
+Given a page of SnapshotItems, publish ``enrich.priority`` exactly once per DISTINCT resource
+that still has ARCHIVE_ITEM rows to convert, naming them. Read-only over the DB, idempotent, and
+MUST never raise — a nudge failure must not break a browse. DI-shaped: the publisher is
 injected so this is unit-tested with fakes (no message bus, no giant worker
 module import)."""
 from __future__ import annotations
@@ -24,6 +21,7 @@ from shared import archive_enrichment as eng  # noqa: E402
 
 class _Item:
     def __init__(self, item_type, snapshot_id, extra_data=None):
+        self.id = f"{snapshot_id}-{id(self)}"
         self.item_type = item_type
         self.snapshot_id = snapshot_id
         self.extra_data = extra_data or {}
@@ -112,6 +110,22 @@ async def test_dedupes_by_resource():
 
     assert nudged == ["rA"]
     assert len(pub.calls) == 1
+    assert pub.calls[0][1]["itemIds"] == [i.id for i in items]
+
+
+@pytest.mark.asyncio
+async def test_what_the_parser_gave_up_is_not_asked_for_on_every_opening():
+    from shared.archive_fts import PARSER_VERSION
+    given_up = _Item("ARCHIVE_ITEM", "s1", {"enrich_status": "failed", "fts_version": PARSER_VERSION})
+    pub = _RecordingPublish()
+    assert await eng.nudge_enrichment(_FakeSession({"s1": "rA"}), [given_up], pub) == [] == pub.calls
+
+
+@pytest.mark.asyncio
+async def test_a_request_names_a_bounded_number_of_items():
+    pub = _RecordingPublish()
+    await eng.nudge_enrichment(_FakeSession({"s1": "rA"}), [_Item("ARCHIVE_ITEM", "s1")] * (eng.NUDGE_MAX + 5), pub)
+    assert len(pub.calls[0][1]["itemIds"]) == eng.NUDGE_MAX
 
 
 @pytest.mark.asyncio
@@ -123,7 +137,7 @@ async def test_body_shape_and_priority():
 
     routing_key, message, priority = pub.calls[0]
     assert routing_key == "enrich.priority"
-    assert message == {"resourceId": "rA", "restoreType": "ARCHIVE_ENRICH"}
+    assert message == {"resourceId": "rA", "restoreType": "ARCHIVE_ENRICH", "itemIds": [items[0].id]}
     assert priority == 9
 
 
@@ -139,49 +153,6 @@ async def test_never_raises_when_publish_throws():
     assert len(pub.calls) == 1  # but the attempt was made
 
 
-# ── nudge_unenriched_export: the EXPORT bug-locus, made testable (seam 2) ──
-@pytest.mark.asyncio
-async def test_export_nudges_and_logs_when_unenriched_present():
-    session = _FakeSession({"s1": "rA"})
-    items = [
-        _Item("ARCHIVE_ITEM", "s1", {"enrich_status": "enriched", "raw": {"subject": "hi"}}),
-        _Item("ARCHIVE_ITEM", "s1", {}),   # un-enriched (no raw) -> would be SKIPPED by export
-        _Item("EMAIL", "s1", {}),
-    ]
-    pub = _RecordingPublish()
-    logged = []
-    nudged = await eng.nudge_unenriched_export(
-        items, session, pub, log=lambda skipped, total: logged.append((skipped, total)))
-
-    assert nudged == ["rA"]              # nudged the resource so a re-export can succeed
-    assert logged == [(1, 2)]           # 1 of 2 archive rows un-enriched
-    assert len(pub.calls) == 1
-
-
-@pytest.mark.asyncio
-async def test_export_does_nothing_when_all_archive_enriched():
-    session = _FakeSession({"s1": "rA"})
-    items = [_Item("ARCHIVE_ITEM", "s1", {"enrich_status": "enriched", "raw": {"subject": "x"}})]
-    pub = _RecordingPublish()
-    logged = []
-    nudged = await eng.nudge_unenriched_export(items, session, pub, log=lambda s, t: logged.append((s, t)))
-
-    assert nudged == []
-    assert logged == []       # nothing skipped -> no skip message
-    assert pub.calls == []
-
-
-@pytest.mark.asyncio
-async def test_export_ignores_selections_with_no_archive():
-    session = _FakeSession({"s1": "rA"})
-    items = [_Item("EMAIL", "s1", {}), _Item("EMAIL_ATTACHMENT", "s1", {})]
-    pub = _RecordingPublish()
-    nudged = await eng.nudge_unenriched_export(items, session, pub)
-
-    assert nudged == []
-    assert pub.calls == []
-
-
 @pytest.mark.asyncio
 async def test_no_nudge_where_no_enrichment_worker_runs(monkeypatch):
     """TM runs no enrichment-worker: every nudge sat in enrich.priority forever and the
@@ -193,8 +164,9 @@ async def test_no_nudge_where_no_enrichment_worker_runs(monkeypatch):
 
 
 def test_tm_ships_the_enrichment_worker_on_demand_only():
-    """TM runs the enrichment-worker so browse/export nudges are consumed (the queue grew without
-    one). Bulk sweep stays off: items are staged only when someone opens a user's archive."""
+    """TM runs the enrichment-worker so the requests of browsing are consumed (the queue grew without
+    one). ENRICH_BULK_ENABLED means nothing to this build; it stays "false" for a rollback, where the
+    earlier worker would copy every archive through its owner's mailbox."""
     import yaml
     k8s = _ROOT / "deploy/taylor-morrison/k8s"
     cm = yaml.safe_load((k8s / "10-configmap.yaml").read_text())["data"]

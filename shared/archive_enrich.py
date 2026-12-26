@@ -1,19 +1,11 @@
-"""Archive PREVIEW ENRICHMENT — pure core.
+"""Archive previews, the pure part: what a parsed archive item (shared/archive_fts.py) writes onto its ``ARCHIVE_ITEM``
+row, so that it is shown, searched and exported like normal mail. The rest: shared/archive_enrichment.py.
 
-Turns a staged Graph JSON message (the scratch-mailbox read of an archive item's
-opaque blob) into the update applied to the source ``ARCHIVE_ITEM`` row, so the
-item becomes previewable/exportable exactly like normal mail. The heavy async
-orchestration (stage → map → persist, paced + incremental) lives in
-``shared/archive_enrichment.py`` + the enrichment-worker; this module is the
-pure, testable transform. Pairs with archive_export.py
-(:meth:`ArchiveExportStager.stage_and_map`).
-
-Backup/restore/export never depend on enrichment — it only unlocks in-browser
-preview + fast export. State lives on the row's ``extra_data.enrich_status``.
+Backup and restore never depend on it. State lives on the row's ``extra_data.enrich_status``.
 """
 from __future__ import annotations
 
-from typing import Optional, Any, Awaitable, Callable, Dict, List
+from typing import Any, Dict
 
 # enrich_status lifecycle on ARCHIVE_ITEM.extra_data
 PENDING = "pending"
@@ -32,14 +24,14 @@ def _addr(entry: Any) -> str:
 
 
 def needs_enrichment(extra_data: Dict[str, Any]) -> bool:
-    """True if this row should be (re)enriched: never touched, or a prior attempt
-    FAILED (retry). Skip when already ENRICHED or currently PROCESSING."""
-    st = (extra_data or {}).get("enrich_status")
-    return st not in (ENRICHED, PROCESSING)
+    """Not converted yet, and not given up by this version of the parser (``fts_version``, archive_enrichment._give_up)."""
+    from shared.archive_fts import PARSER_VERSION
+    ed = extra_data or {}
+    return ed.get("enrich_status") not in (ENRICHED, PROCESSING) and int(ed.get("fts_version") or 0) < PARSER_VERSION
 
 
 def enrichment_from_message(graph_json: Dict[str, Any]) -> Dict[str, Any]:
-    """Build the row update from a staged Graph message. Returns
+    """Build the row update from a Graph-shaped message. Returns
     ``{"name": <subject>, "extra_data_patch": {...}}`` — the worker merges the
     patch into the row's ``extra_data`` and sets ``name`` so the browse list
     shows the real subject and click-to-preview renders off ``raw``."""
@@ -76,32 +68,3 @@ def conversion_progress(total, write_pct, log, *, every=50, lo=5, hi=40):
             state["pct"] = pct
             await write_pct(pct)
     return tick
-
-
-async def enrich_items(
-    stager: Any,
-    items: List[Any],
-    apply_update: Callable[[Any, str, Dict[str, Any]], Awaitable[None]],
-    on_converted: Optional[Callable[[], Awaitable[None]]] = None,
-) -> int:
-    """Stage ``items`` (ARCHIVE_ITEM rows), map each staged Graph message back to
-    its source row, and persist the enrichment. ``apply_update(row, name, patch)``
-    writes ONE row (the worker supplies the DB write). Per-item failures are
-    logged + isolated — one bad row never aborts the batch. Returns the count of
-    successfully enriched rows.
-
-    ``stager`` is an :class:`archive_export.ArchiveExportStager` whose
-    ``download_blob`` fetches each row's opaque blob; it owns the temp-folder
-    lifecycle + guaranteed cleanup."""
-    enriched = 0
-    async for src, msg in stager.stage_and_map(items):
-        try:
-            e = enrichment_from_message(msg)
-            await apply_update(src, e["name"], e["extra_data_patch"])
-            enriched += 1
-            if on_converted is not None:
-                await on_converted()
-        except Exception as ex:  # noqa: BLE001 - isolate per-row failures
-            print(f"[archive_enrich] enrich failed for "
-                  f"{getattr(src, 'external_id', None)}: {type(ex).__name__}: {ex}")
-    return enriched
