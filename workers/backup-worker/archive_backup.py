@@ -252,6 +252,9 @@ BATCH = 20
 # an item may be re-POSTed to a Location URL at most twice; still redirecting
 # after that counts as a failed item.
 MAX_EXPORT_HOPS = 2
+# An item whose answer broke off every time it was asked for alone: that many more rounds, after the throttle steps' waits
+# and once everything else is stored. Then it is failed under its name (PARTIAL), and the next backup asks again.
+BROKEN_EXPORT_ROUNDS = 2
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>]+")
 
@@ -1942,7 +1945,7 @@ def archive_source_visibility(graph_client):
 async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, worker_id, force_full,
                                settings, fence, copy_capture, factory=None, persist_batch=None, recoverable=False):
     from shared.archive_capture import ArchiveCapture, ArchiveConflict, archive_final_gate, canonical_base
-    from shared.archive_provider import export_items, export_items_spooled, export_base, item_error, ArchiveExportOversize
+    from shared.archive_provider import BrokenExport, export_items, export_items_spooled, export_base, item_error
     from shared.provider_read import ProviderReadError
     from shared.provider_admission import ProviderDeferred
     from shared.provider_runtime import current_execution, defer_provider, provider_transfer_scope
@@ -2113,6 +2116,17 @@ async def _run_durable_archive(graph_client, resource, snapshot, tenant, *, work
                     del response
                     for target, rows in redirects.items():
                         await process(rows, target, hops + 1)
+            except BrokenExport as exc:
+                rounds = ((chunk[0]['receipt'] or {}).get('busy') or {}).get('tries', 0)
+                if len(chunk) > 1:
+                    half = len(chunk) // 2
+                    await process(chunk[:half], url, hops)
+                    await process(chunk[half:], url, hops)
+                elif rounds < BROKEN_EXPORT_ROUNDS:     # asked again when everything else is stored
+                    await ledger.item_errors([(chunk[0], exc.stage, exc.code, True, None)])
+                else:
+                    await ledger.fail_items(ids, exc.stage, provider_error.note(
+                        exc, 'archive_export', snapshot=snapshot.id, request=('POST', url)))
             except (ProviderReadError, ValueError, httpx.HTTPError) as exc:
                 await ledger.fail_items(ids, getattr(exc, 'stage', 'export_failed'), provider_error.note(
                     exc, 'archive_export', snapshot=snapshot.id, request=('POST', url)))
@@ -2241,7 +2255,7 @@ async def _run_recoverable(graph_client, tree, persist, settings, on_progress):
     what is new exported, for as long as their share of the run lasts. Microsoft's waits are waited out here, so its worker keeps
     the run. What is left is read by the next backup. A lost worker or lease ends the run as ever; anything else ends only this."""
     from shared.archive_capture import ArchiveConflict
-    from shared.archive_provider import export_base, export_items_spooled, item_error
+    from shared.archive_provider import BrokenExport, export_base, export_items_spooled, item_error
     from shared.provider_read import ProviderReadError
     from shared.provider_runtime import ProviderTurnDeferred, current_execution, provider_hold_turn_scope, provider_transfer_scope
     byte_limit = max(1024, int(getattr(settings, 'ARCHIVE_EXPORT_RESPONSE_BYTES', 16 * 1024 * 1024)))
@@ -2274,6 +2288,10 @@ async def _run_recoverable(graph_client, tree, persist, settings, on_progress):
                 export_base(target, tree.main)
                 await export(there, target, hops + 1)
         except (ProviderReadError, ValueError, httpx.HTTPError) as exc:
+            if isinstance(exc, BrokenExport) and len(rows) > 1:
+                half = len(rows) // 2
+                await export(rows[:half], url, hops)
+                return await export(rows[half:], url, hops)
             await tree.fail_items(ids, getattr(exc, 'stage', 'export_failed'), provider_error.note(
                 exc, 'archive_export', snapshot=tree.fence.snapshot_id, request=('POST', url)))
         except Exception:

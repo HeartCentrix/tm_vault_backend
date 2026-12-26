@@ -40,6 +40,9 @@ def backup(store, monkeypatch):
             async def export(graph, url, ids, **kwargs):
                 asked.append(list(ids))
                 errors = {i: answer(i, sum(i in chunk for chunk in asked)) for i in ids}
+                for error in errors.values():
+                    if isinstance(error, Exception):        # not of one item: the whole answer cannot be read
+                        raise error
                 yield {'value': [{'itemId': i, 'error': errors[i]} if errors[i] else
                                  {'itemId': i, 'changeKey': 'a', 'data': base64.b64encode(b'abc').decode()} for i in ids]}
             monkeypatch.setattr('shared.archive_provider.export_items_spooled', export)
@@ -181,3 +184,33 @@ async def test_a_refused_item_keeps_the_whole_error_and_a_busy_one_is_classified
     await backup.begin()
     await backup.turn(only(SERVER_BUSY, until=1))
     assert not provider_error.noted(backup.scope[1].id)
+
+
+def unreadable():
+    from shared.archive_provider import BrokenExport
+    return BrokenExport('archive_export_invalid_base64')
+
+
+async def test_an_answer_that_broke_off_once_costs_no_item(backup):
+    """Real Microsoft, 2026-12-26: one unreadable answer failed its 10 items, and the next run got all of them."""
+    await backup.begin()
+    result = await backup.turn(only(unreadable(), until=1))
+    assert (result['item_count'], result['files_failed']) == (TOTAL, 0)
+    assert backup.asks() == [20, 10]
+    assert 'archive_folder_diagnostics' not in await backup.extra()
+
+
+async def test_an_item_whose_answer_always_breaks_off_is_failed_alone_after_two_more_rounds(backup):
+    await backup.begin()
+    result = await backup.turn(only(unreadable()))
+    assert (result['item_count'], result['files_failed']) == (TOTAL - 1, 1)
+    assert backup.asks() == [20, 10, 5, 3, 1, 1, 1] or backup.asks() == [20, 10, 5, 2, 1, 1, 1]
+    row = await backup.row()
+    assert (row.state, row.gap_kind) == ('failed', 'archive_export_invalid_base64')
+    [record] = provider_error.noted(backup.scope[1].id)
+    assert row.receipt == {'providerError': record['id']}
+    # the next run asks for it again, alone
+    await backup.finish()
+    await backup.begin()
+    result = await backup.turn(only(None))
+    assert (result['item_count'], result['files_failed']) == (TOTAL, 0) and backup.asks() == [1]

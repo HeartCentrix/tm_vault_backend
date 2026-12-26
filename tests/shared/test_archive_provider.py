@@ -331,3 +331,69 @@ def test_an_items_error_never_carries_its_message_or_an_unsafe_code():
     from shared.archive_provider import item_error
     assert item_error({'code': 'has spaces and a subject', 'message': 'subject'}) == (None, None, False)
     assert item_error('text') == item_error(None) == (None, None, False)
+
+
+BROKEN = {
+    'archive_export_truncated': b'{"value":[{"itemId":"a","changeKey":"v1","data":"QUJD',
+    'archive_export_invalid_base64': b'{"value":[{"itemId":"a","data":"QUJD{"error":{"code":"ErrorTimeoutExpired","message":"a subject"}}',
+    'archive_export_malformed_envelope': b'{"value":[{"itemId":"a","data":"QUJD"}',
+}
+
+
+def _answers(monkeypatch, *bodies):
+    """A graph that answers with ``bodies`` in turn, then with an empty list; the ids and waits it saw."""
+    asked, waits = [], []
+
+    class Graph:
+        async def _get_token(self): return 'synthetic'
+
+        @asynccontextmanager
+        async def _admit_data_request(self, *a, **kw): yield
+
+        @asynccontextmanager
+        async def _http_session(self):
+            def respond(request):
+                import json
+                asked.append(json.loads(request.content)['itemIds'])
+                body = bodies[len(asked) - 1] if len(asked) <= len(bodies) else b'{"value":[]}'
+                return httpx.Response(200, content=body)
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client: yield client
+
+    async def pause(delay): waits.append(delay)
+    monkeypatch.setattr('shared.archive_provider.asyncio.sleep', pause)
+    return Graph(), asked, waits
+
+
+@pytest.mark.parametrize('stage', BROKEN)
+async def test_a_broken_answer_for_one_item_is_asked_again_and_then_fails(monkeypatch, caplog, stage):
+    from shared.archive_provider import export_items_spooled
+    from shared.provider_read import ProviderReadError
+    graph, asked, waits = _answers(monkeypatch, BROKEN[stage])
+    async with export_items_spooled(graph, URL, ['a'], timeout=10) as response:
+        assert response == {'value': []}
+    assert len(asked) == 2 and waits == [2]
+    graph, asked, waits = _answers(monkeypatch, *[BROKEN[stage]] * 9)
+    with pytest.raises(ProviderReadError) as raised:
+        async with export_items_spooled(graph, URL, ['a'], timeout=10): pass
+    assert raised.value.stage == stage and len(asked) == 4
+    line = [r.getMessage() for r in caplog.records if 'archive_export_broken' in r.getMessage()][0]
+    assert f'stage={stage}' in line and f'received={len(BROKEN[stage])}' in line and f'announced={len(BROKEN[stage])}' in line
+    assert 'subject' not in caplog.text and 'QUJD' not in caplog.text
+
+
+@pytest.mark.parametrize('stage', BROKEN)
+async def test_a_broken_answer_for_several_items_is_given_back_at_once_to_be_split(monkeypatch, stage):
+    """Never as the turn's hand-back: the caller asks for fewer items."""
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from shared import provider_runtime as runtime
+    from shared.archive_provider import BrokenExport, export_items_spooled
+    graph, asked, waits = _answers(monkeypatch, *[BROKEN[stage]] * 9)
+    marker = runtime._EXECUTION.set(runtime.ProviderExecution(None, SimpleNamespace(work_id=uuid4())))
+    try:
+        for ids, calls in ((['a', 'b'], 1), (['a'], 5)):
+            with pytest.raises(BrokenExport) as raised:
+                async with export_items_spooled(graph, URL, ids, timeout=10): pass
+            assert raised.value.stage == stage and len(asked) == calls
+    finally:
+        runtime._EXECUTION.reset(marker)
