@@ -36,7 +36,7 @@ from shared.chat_catalogue_identity import (
 from shared.chat_capture_graph import (
     EXTERNAL_LINK, EXTERNAL_TENANT_FILE, UNTRUSTED_TARGET, source_unavailable, ChatContentInterrupted, ChatContentLengthChanged,
     ChatFileLookupIncomplete, ChatGraphError, GraphContentDenied, GraphFileNotListed, GraphSourceRefused, MALWARE_DETECTED,
-    StrictChatGraphSource,
+    StrictChatGraphSource, _hosted_view,
     effective_capture_scope_hash, pinned_chat_source,
 )
 from shared.graph_file_reference import hash_readings, loop_app_target, loop_card_link
@@ -1135,7 +1135,7 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
             del pending[:]
             await _stage(factory, keeper, batch)
 
-    async def capture_binary(kind, child, identifier, marker):
+    async def capture_binary(kind, child, identifier, marker, recorded=None):
         shape = ledger.shape if kind == "CHAT_ATTACHMENT" and observation == 0 else (lambda *_: None)
         if kind == "CHAT_ATTACHMENT" and ledger.lock_active(child["id"], identifier):
             stats.unresolved += 1
@@ -1174,6 +1174,11 @@ async def _observe(*, scope, keeper, factory, storage, source, ledger, observati
                         repeated = await _kept_record(row, child, exc)
                     if repeated is None and not _settles_now(exc, kind, child):
                         repeated = await _repeated_refusal(factory, scope, child["id"], identifier, exc)
+                elif _settles_now(exc, kind, child) and exc.status_code in (404, 410):
+                    # A record stands as it is, also one of an older build without a reason (recorded == {}): a chat
+                    # nobody touched must not count as changed because the reason is new or worded differently.
+                    repeated = (recorded or None) if recorded is not None else {
+                        "reason": "picture_gone", "http_status": exc.status_code, "code": _identifier(getattr(exc, "code", None))}
                 settled = ledger.record_binary_failure(observation, kind, child, identifier, exc, stats, pending, repeated)
                 trace["end"] = "metadata_only" if settled else "unresolved"
                 shape(child, "settled" if settled else "unresolved")
@@ -1243,20 +1248,20 @@ async def _known_hosted(factory, scope, messages):
     return found
 
 
-async def _known_unavailable(factory, scope) -> set:
-    """(graph id, parent id) of this chat's hosted contents already recorded unavailable (byte-less).
-    That is final: a re-read records them unavailable again without a request (Railway 2026-11-06:
-    every re-read of a 1:1 chat fetched a call recording's /views/video, which Microsoft never serves;
-    the recording itself is backed up from the organizer's OneDrive). A new hosted id is fetched.
+async def _known_unavailable(factory, scope) -> dict:
+    """{(graph id, parent id): stored reason, or {}} of this chat's hosted contents already recorded unavailable
+    (byte-less), as the newest record has it. For a video that is final: a re-read records it unavailable again without a
+    request (Railway 2026-11-06: every re-read of a 1:1 chat fetched a call recording's /views/video, which Microsoft never
+    serves; the recording itself is backed up from the organizer's OneDrive). A new hosted id is fetched.
     Only videos: older builds also recorded an image's 500 unavailable, so other items are asked again."""
-    from shared.chat_capture_graph import _hosted_view
+    payload = func.cast(ChatItemVersion.payload, JSONB)
 
     async def find(session):
-        return set((await session.execute(select(ChatItemVersion.graph_id, ChatItemVersion.parent_graph_id).where(
+        return (await session.execute(select(ChatItemVersion.graph_id, ChatItemVersion.parent_graph_id, payload[SOURCE_EXCLUSION_FIELD]).where(
             ChatItemVersion.tenant_id == scope.tenant_id, ChatItemVersion.chat_id == scope.chat_id,
             ChatItemVersion.item_type == "CHAT_HOSTED_CONTENT", ChatItemVersion.object_id.is_(None),
-            func.cast(ChatItemVersion.payload, JSONB)[SOURCE_UNAVAILABLE_FIELD].astext == "true"))).all())
-    return {(g, p) for g, p in await run_catalogue_transaction(factory, find) if _hosted_view(g) == "video"}
+            payload[SOURCE_UNAVAILABLE_FIELD].astext == "true").order_by(ChatItemVersion.created_at))).all()
+    return {(g, p): reason or {} for g, p, reason in await run_catalogue_transaction(factory, find)}
 
 
 async def _observe_pages(*, scope, keeper, factory, source, ledger, observation, exclude_message, folder_path,
@@ -1341,6 +1346,7 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
                     for child in values:
                         if kind == "CHAT_HOSTED_CONTENT" and observation == 0 and gone is None:
                             gone = await _known_unavailable(factory, scope)
+                        recorded = (gone or {}).get((child["id"], identifier)) if kind == "CHAT_HOSTED_CONTENT" else None
                         if kind == "CHAT_ATTACHMENT" and _inline_card(child):
                             if observation == 0:
                                 ledger.shape(child, "inline")
@@ -1348,16 +1354,16 @@ async def _observe_pages(*, scope, keeper, factory, source, ledger, observation,
                             if ledger.record(observation, captured) and observation == 0:
                                 pending.append(captured)
                         elif ((observation and ledger.unavailable_in_first_pass(kind, child["id"], identifier))
-                              or (kind == "CHAT_HOSTED_CONTENT" and (child["id"], identifier) in (gone or ()))):
+                              or (recorded is not None and _hosted_view(child["id"]) == "video")):
                             # Pass 2 re-observes membership; bytes Microsoft could not serve in
                             # pass 1 (or in an earlier capture, for hosted content) are not fetched again.
-                            evidence = ledger.first_pass_evidence(kind, child["id"], identifier)
+                            evidence = ledger.first_pass_evidence(kind, child["id"], identifier) or recorded
                             ledger.unavailable(observation, kind, child["id"], identifier, evidence)
                             captured = _unavailable_child(kind, child, identifier, evidence)
                             if ledger.record(observation, captured) and observation == 0:
                                 pending.append(captured)
                         else:
-                            await pool.submit(capture_binary(kind, child, identifier, marker))
+                            await pool.submit(capture_binary(kind, child, identifier, marker, recorded))
                         await flush(200)
             stats.pages += 1
             resource_progress.progress("chat messages")

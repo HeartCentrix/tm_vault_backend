@@ -465,6 +465,7 @@ _EXCLUSION_REASONS = {
     "not_found": "Microsoft 365 returned no file at the requested location.",
     "app_content_denied": "The app read the file metadata. Graph denied both the drive and share downloads for this app.",
     "not_listed": "Graph refused the share and path. The app could read the folder but the file was not listed.",
+    "picture_gone": "The message still names this picture or recording, but Microsoft no longer has it.",
     "no_reference_url": "Microsoft listed this file reference without a link to the file.",
     "sharepoint_page": "The link opens a SharePoint page, not a file. The link is kept; pages belong to the backup of their site.",
     "sharepoint_list": "The link opens a SharePoint list, not a file. The link is kept; lists belong to the backup of their site.",
