@@ -1244,6 +1244,35 @@ async def test_deferral_inside_pass_two_resumes_from_its_cursor(store, source_ad
     assert len(keys) == len(set(keys)) == 300
 
 
+async def test_pass_two_goes_on_when_the_database_has_no_shared_memory_for_a_parallel_query(store, source_adapter, second_pass_resume):
+    """Dev tenant 2026-12-26, a chat of 100,000 messages: comparing pass 2 with the staged rows was planned as a parallel
+    query, PostgreSQL refused it ("could not resize shared memory segment"), and after 75 minutes the whole chat was dropped."""
+    from sqlalchemy import event
+    refused = []
+
+    def compare(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith('SELECT chat_inventory_items.logical_key, chat_item_versions.id'):
+            refused.append(statement)
+            statement = statement.replace('WHERE ', 'WHERE room_for_a_parallel_query() AND ', 1)
+        return statement, parameters
+    async with store.factory.begin() as db:
+        await db.execute(text("""CREATE FUNCTION room_for_a_parallel_query() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN
+            IF current_setting('max_parallel_workers_per_gather')::int > 0 THEN
+                RAISE EXCEPTION 'could not resize shared memory segment' USING ERRCODE = '53100'; END IF;
+            RETURN true; END $$"""))
+    engine = store.factory.kw['bind'].sync_engine
+    event.listen(engine, 'before_cursor_execute', compare, retval=True)
+    try:
+        pager = _Pager(source_adapter.source)
+        scope = await _deferred_then_resumed(store, source_adapter, pager, defer_call=1, defer_page=3)
+    finally:
+        event.remove(engine, 'before_cursor_execute', compare)
+    attempts, association, keys, inventory = await _published(store, scope)
+    assert refused and [before for before, _ in pager.calls[2:]] == [_boundary(149)]   # nothing was read again
+    assert [(a.generation, a.state) for a in attempts] == [(2, 'PUBLISHED')]
+    assert association.coverage_status == 'COMPLETE' and len(keys) == len(set(keys)) == 300
+
+
 @pytest.mark.parametrize('change,index,restarted', [('edit', 200, True), ('delete', 200, True), ('edit', 10, False)],
                          ids=['edit_unverified', 'delete_unverified', 'edit_after_its_second_read'])
 async def test_change_while_pass_two_is_suspended(store, source_adapter, second_pass_resume, change, index, restarted):

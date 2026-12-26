@@ -44,6 +44,7 @@ Pinned by tests/shared/test_db_retry_transient_classification.py.
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 from typing import Any, Optional
 
@@ -302,12 +303,26 @@ async def run_db_transaction(session_factory, operation, attempts=3):
 
     The operation receives the session and must not commit or roll it back.
     Only full transaction aborts are retried; other error policies are unchanged.
+
+    One of them is a parallel query without shared memory (53100, 53200): a container often has 64 MB of it, and every
+    pooled connection that ever ran a parallel query keeps about one until it closes. The transaction runs once more
+    with parallel queries off, which need none, so a chat read for an hour is not dropped for a comparison.
     """
-    async def owned_operation():
+    async def owned_operation(parallel=True):
         async with session_factory() as session:
             async with session.begin():
+                if not parallel:
+                    from sqlalchemy import text
+                    await session.execute(text("SET LOCAL max_parallel_workers_per_gather = 0"))
                 return await operation(session)
-    return await run_owned_db_operation(owned_operation, attempts=attempts)
+    try:
+        return await run_owned_db_operation(owned_operation, attempts=attempts)
+    except Exception as exc:
+        if first_db_sqlstate(exc) not in {"53100", "53200"}:
+            raise
+        logging.getLogger(__name__).warning(
+            "database had no shared memory for a parallel query; running the transaction again without one")
+    return await run_owned_db_operation(lambda: owned_operation(parallel=False), attempts=attempts)
 
 
 async def run_catalogue_transaction(session_factory, operation, attempts=3):
