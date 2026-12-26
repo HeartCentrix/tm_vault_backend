@@ -1,78 +1,36 @@
-"""Archive PREVIEW-ENRICHMENT engine — the per-resource unit of work, DI-shaped.
+"""Archive previews: stored archive items made readable from their own blob, without Microsoft.
 
-Backup stores archive items as OPAQUE MAPI blobs (see shared/archive_export.py);
-they can't be parsed, so to make an item previewable we STAGE it: import the
-blob into a temp folder of the user's own PRIMARY mailbox, read it back as normal
-Graph JSON, write that JSON onto the source ``ARCHIVE_ITEM`` row, delete the temp
-copy. This module owns the *orchestration* of that for ONE resource; the pure
-transform lives in ``archive_enrich`` and the staging loop in ``archive_export``.
+Backup stores an archive item as the opaque blob Exchange exported. shared/archive_fts.py reads that blob; this module
+writes the result onto the item's ``ARCHIVE_ITEM`` row (``extra_data.raw``, the Graph shape of normal mail) and stores its
+files as sibling ``ARCHIVE_ATTACHMENT`` rows, so that preview, search and export treat it as mail. Earlier builds copied
+the blob into a temporary folder of the user's own mailbox and read it back there; nothing here talks to a mailbox.
 
-``enrich_resource`` is the single unit reused by BOTH callers in the enrichment
-service: the on-demand consumer (a user opened their archive → do theirs first)
-and the bulk-parallel loop (background sweep across every user). It's idempotent
-and incremental — only rows that still ``needs_enrichment`` are staged, so
-re-firing is safe and cheap.
-
-The impure edges (row load, staging construction, DB write, mailbox resolution)
-are injectable so the orchestration is unit-tested with fakes. The two SQL
-helpers are DB-bound and proven by the live round-trip.
+Asked for by a person only: ``enrich_page`` and ``enrich_snapshot`` when somebody opens an archive (enrichment-worker),
+``enrich_selected`` when somebody exports from it (restore-worker). A blob the parser cannot read keeps its row as it is,
+marked (``_give_up``): no preview, named in an export, restorable.
 """
 from __future__ import annotations
 
-import base64 as _b64
 import asyncio
+import hashlib
 import os
-import hashlib as _hashlib
+import tempfile
 import uuid as _uuid
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Dict, List
 
-from sqlalchemy import select, or_, delete as _sa_delete
+from sqlalchemy import Integer, cast, delete as _sa_delete, func, or_, select
 
-from shared.models import Snapshot, SnapshotItem
-from shared.json_projection import readable_json
 from shared import archive_enrich as ae
-from shared import archive_graph
-from shared.archive_export import (
-    ArchiveExportStager,
-    LiveStagingOps,
-    post_json_no_auth,
-)
+from shared.json_projection import readable_json
+from shared.models import Snapshot, SnapshotItem
 
 ARCHIVE_ITEM_TYPE = "ARCHIVE_ITEM"
 ARCHIVE_ATTACHMENT_TYPE = "ARCHIVE_ATTACHMENT"
 ARCHIVE_WORKLOAD = "archive"
-
-
-def plan_archive_attachments(attachments) -> List[Dict[str, Any]]:
-    """Decode + hash the fileAttachments that carry ``contentBytes``. Pure — no
-    DB, no storage, no network. These become sibling ARCHIVE_ATTACHMENT rows
-    (mirroring EMAIL_ATTACHMENT) so export can inline the real bytes via the
-    unchanged mail attachment path. itemAttachment (nested email → carried in
-    ``item``, not contentBytes) and referenceAttachment (cloud link, no bytes)
-    are skipped — their content rides inside the lossless opaque MAPI blob."""
-    out: List[Dict[str, Any]] = []
-    for a in (attachments or []):
-        if not isinstance(a, dict):
-            continue
-        cb = a.get("contentBytes")
-        if not cb:
-            continue
-        try:
-            data = _b64.b64decode(cb, validate=True)
-        except Exception:
-            continue
-        if not data:
-            continue
-        out.append({
-            "att_id": a.get("id") or _hashlib.sha256((a.get("name") or "att").encode()).hexdigest()[:16],
-            "name": a.get("name") or "attachment",
-            "content_type": a.get("contentType"),
-            "is_inline": bool(a.get("isInline")),
-            "content_id": a.get("contentId"),
-            "data": data,
-            "content_hash": _hashlib.sha256(data).hexdigest(),
-        })
-    return out
+CONCURRENCY = 4                         # items converted at once
+LARGE = 8 * 1024 * 1024                 # of these only one: the blob is held in memory, its large files on disk
+BATCH = 200                             # rows read at once
+NUDGE_MAX = 1000                        # rows one request names: a page
 
 
 def delete_archive_attachments_stmt(snapshot_id, parent_external_id):
@@ -87,77 +45,27 @@ def delete_archive_attachments_stmt(snapshot_id, parent_external_id):
     )
 
 
-# ── DB helpers (Postgres; statement builders are compile-tested, no DB) ────
-def pending_archive_rows_stmt(resource_id):
-    """The CURRENT set of ARCHIVE_ITEM rows for one resource — newest row per
-    ``external_id`` (delta backups re-emit a changed item on a later snapshot;
-    we want its latest captured blob). Enrich-status is filtered in Python by
-    the caller via ``needs_enrichment`` so the SQL stays a plain newest-wins
-    dedupe. Excludes tombstones."""
-    return (
-        select(SnapshotItem)
-        .join(Snapshot, SnapshotItem.snapshot_id == Snapshot.id)
-        .where(
-            Snapshot.resource_id == resource_id,
-            SnapshotItem.item_type == ARCHIVE_ITEM_TYPE,
-            SnapshotItem.is_deleted.is_(False),
-        )
-        # DISTINCT ON (external_id) keeping the row from the newest snapshot.
-        .order_by(SnapshotItem.external_id, Snapshot.created_at.desc())
-        .distinct(SnapshotItem.external_id)
-    )
-
-
-def find_pending_archive_resource_ids_stmt(limit: int = 50):
-    """Resource ids that have at least one ARCHIVE_ITEM row still needing
-    enrichment — the work-list for the bulk sweep. A row is pending when its
-    ``enrich_status`` is NULL/absent or FAILED (retry); ENRICHED/PROCESSING are
-    excluded.
-
-    ``extra_data`` is a generic ``JSON`` column (not JSONB), so ``.astext`` is
-    unavailable — ``.as_string()`` is the portable accessor and emits ``->>``
-    (quote-stripped text) so the equality against 'enriched'/'processing' is
-    correct (``cast(-> , str)`` would compare against '"enriched"' and never
-    match). ponytail: filters on ``metadata->>'enrich_status'`` with no index —
-    fine at demo scale; add a partial expression index if the sweep gets hot."""
-    enrich_status = readable_json(SnapshotItem.extra_data)["enrich_status"].as_string()
-    return (
-        select(Snapshot.resource_id)
-        .join(SnapshotItem, SnapshotItem.snapshot_id == Snapshot.id)
-        .where(
-            SnapshotItem.item_type == ARCHIVE_ITEM_TYPE,
-            SnapshotItem.is_deleted.is_(False),
-            or_(
-                enrich_status.is_(None),
-                enrich_status.notin_([ae.ENRICHED, ae.PROCESSING]),
-            ),
-        )
-        .distinct()
-        .limit(limit)
-    )
-
-
-async def pending_archive_rows(session, resource_id) -> List[SnapshotItem]:
-    return list((await session.execute(pending_archive_rows_stmt(resource_id))).scalars().all())
-
-
-async def find_pending_archive_resource_ids(session, limit: int = 50) -> List[Any]:
-    rows = (await session.execute(find_pending_archive_resource_ids_stmt(limit))).all()
-    return [row[0] for row in rows]
+def pending_rows_stmt(snapshot_id, *, after="", limit=BATCH):
+    """The next items of a snapshot that need_enrichment, in the order of (snapshot_id, item_type, external_id)."""
+    from shared.archive_fts import PARSER_VERSION
+    ed = readable_json(SnapshotItem.extra_data)
+    status = ed["enrich_status"].as_string()
+    return (select(SnapshotItem)
+            .where(SnapshotItem.snapshot_id == snapshot_id, SnapshotItem.item_type == ARCHIVE_ITEM_TYPE,
+                   SnapshotItem.external_id > after, SnapshotItem.is_deleted.is_not(True),
+                   or_(status.is_(None), status.notin_([ae.ENRICHED, ae.PROCESSING])),
+                   func.coalesce(cast(ed["fts_version"].as_string(), Integer), 0) < PARSER_VERSION)
+            .order_by(SnapshotItem.external_id).limit(limit))
 
 
 async def nudge_enrichment(session, items, publish) -> List[str]:
-    """Publish ``enrich.priority`` once per DISTINCT resource among ``items`` that
-    still has un-enriched ARCHIVE_ITEM rows — the SINGLE on-demand nudge shared by
-    BROWSE (snapshot-service) and EXPORT (restore-worker), so both actually kick
-    preview-enrichment for exactly the rows they'd otherwise skip (an un-enriched
-    archive row has no Graph JSON, so export drops it — without this nudge those
-    rows never enrich on their own and re-exporting stays incomplete forever).
+    """Publish ``enrich.priority`` once per DISTINCT resource among the browsed ``items`` that
+    still has ARCHIVE_ITEM rows to convert, naming those rows (``itemIds``, at most NUDGE_MAX): the
+    enrichment-worker does them first.
 
     ``publish(routing_key, message, priority=...)`` is injected (``message_bus.
-    publish`` in prod; a fake in tests). Read-only over the DB + idempotent (the
-    worker's in-flight guard + ``needs_enrichment`` absorb duplicate nudges), and
-    it MUST never raise — a nudge failure must not break a browse or an export.
+    publish`` in prod; a fake in tests). Read-only over the DB, idempotent, and
+    it MUST never raise — a nudge failure must not break a browse.
     Returns the sorted resource ids actually nudged (for logging/tests).
 
     ARCHIVE_ENRICH_NUDGE_ENABLED=false (a deployment with no enrichment-worker, e.g. TM)
@@ -165,7 +73,7 @@ async def nudge_enrichment(session, items, publish) -> List[str]:
     if os.getenv("ARCHIVE_ENRICH_NUDGE_ENABLED", "true").lower() not in ("true", "1", "yes"):
         return []
     snap_to_rid: Dict[Any, Any] = {}
-    want: List[Any] = []  # distinct resource ids to nudge, first-seen order
+    want: Dict[Any, List[str]] = {}  # resource id -> its rows to convert, first-seen order
     for it in items or []:
         if getattr(it, "item_type", None) != ARCHIVE_ITEM_TYPE:
             continue
@@ -181,14 +89,14 @@ async def nudge_enrichment(session, items, publish) -> List[str]:
                 snap = None
             snap_to_rid[sid] = getattr(snap, "resource_id", None) if snap else None
         rid = snap_to_rid[sid]
-        if rid is not None and rid not in want:
-            want.append(rid)
+        if rid is not None:
+            want.setdefault(rid, []).append(str(getattr(it, "id", "")))
     nudged: List[str] = []
-    for rid in want:
+    for rid, ids in want.items():
         try:
             await publish(
                 "enrich.priority",
-                {"resourceId": str(rid), "restoreType": "ARCHIVE_ENRICH"},
+                {"resourceId": str(rid), "restoreType": "ARCHIVE_ENRICH", "itemIds": ids[:NUDGE_MAX]},
                 priority=9,
             )
             nudged.append(str(rid))
@@ -198,260 +106,156 @@ async def nudge_enrichment(session, items, publish) -> List[str]:
     return sorted(nudged)
 
 
-async def nudge_unenriched_export(items, session, publish, *, log=None) -> List[str]:
-    """EXPORT bug-locus, made testable: an ARCHIVE_ITEM row with no
-    ``extra_data.raw`` carries only the opaque MAPI blob, so it CAN'T be exported
-    to EML/MBOX/PST — the export path must SKIP it. Pre-fix it skipped silently
-    and never enriched, so a re-export never completed. This counts the skipped
-    (un-enriched) archive rows, calls ``log(skipped, total_archive)`` if any, and
-    nudges preview-enrichment for them (via :func:`nudge_enrichment`) so a later
-    re-export succeeds. No-op (returns []) when the selection has no archive rows
-    or they're all enriched. Never raises."""
-    arch = [it for it in (items or []) if getattr(it, "item_type", None) == ARCHIVE_ITEM_TYPE]
-    if not arch:
-        return []
-    skipped = sum(1 for it in arch if not ((getattr(it, "extra_data", None) or {}).get("raw")))
-    if not skipped:
-        return []
-    if log is not None:
-        try:
-            log(skipped, len(arch))
-        except Exception:  # noqa: BLE001 - logging must never break an export
-            pass
-    return await nudge_enrichment(session, items, publish)
+# ── one item ───────────────────────────────────────────────────────────────
+def _attachment_row(parent, plan, blob_path) -> SnapshotItem:
+    """A file of an archive item, as EMAIL_ATTACHMENT rows are for mail."""
+    return SnapshotItem(
+        id=_uuid.uuid4(), snapshot_id=parent.snapshot_id, tenant_id=parent.tenant_id,
+        external_id=f"{parent.external_id}::{plan['att_id']}", parent_external_id=parent.external_id,
+        item_type=ARCHIVE_ATTACHMENT_TYPE, name=plan["name"], folder_path=parent.folder_path,
+        content_hash=plan["content_hash"], content_checksum=plan["content_hash"], content_size=plan["size"],
+        blob_path=blob_path, backend_id=parent.backend_id,
+        extra_data={"parent_item_id": parent.external_id, "attachment_kind": "fileAttachment",
+                    "content_type": plan["content_type"], "is_inline": plan["is_inline"], "content_id": plan["content_id"]})
 
 
-# ── per-resource orchestration ────────────────────────────────────────────
-def _build_stager(*, gc, user_id, primary_id, folder_name, download_blob,
-                  batch_size, worker_id, post_json):
-    ops = LiveStagingOps(
-        gc, user_id=user_id, primary_mailbox_id=primary_id,
-        folder_name=folder_name, post_json=post_json,
-    )
-    return ArchiveExportStager(
-        ops=ops, download_blob=download_blob,
-        batch_size=batch_size, worker_id=worker_id,
-    )
+async def _store_file(shard, row, plan) -> str:
+    """Where the file's bytes are now: an equal file of the tenant is not stored twice."""
+    from shared.azure_storage import azure_storage_manager as manager, upload_blob_with_dedup, upload_blob_with_dedup_from_file
+    container = manager.get_container_name(str(row.tenant_id), ARCHIVE_WORKLOAD)
+    # By content: two Graph ids joined are longer than one path segment may be in SeaweedFS.
+    path = manager.build_blob_path(str(row.tenant_id), str(row.resource_id), str(row.snapshot_id), f"att_{plan['content_hash'][:40]}")
+    if plan.get("path"):
+        result = await upload_blob_with_dedup_from_file(row.tenant_id, plan["content_hash"], container, path, plan["path"], shard,
+                                                        file_size=plan["size"], max_retries=3)
+    else:
+        result = await upload_blob_with_dedup(row.tenant_id, plan["content_hash"], container, path, plan["data"], shard, max_retries=3)
+    if not (result or {}).get("success"):
+        raise RuntimeError("a file of the archive item could not be stored")
+    return result.get("blob_path") or path
 
 
-async def enrich_resource(
-    *,
-    session_factory,
-    resource,
-    gc,
-    download_blob: Callable[[Any], Awaitable[Optional[bytes]]],
-    upload_attachment: Optional[Callable[..., Awaitable[Any]]] = None,
-    batch_size: int = 50,
-    worker_id: str = "enrich",
-    resolve_primary_mailbox_id: Optional[Callable[..., Awaitable[Optional[str]]]] = None,
-    post_json=None,
-    _load_pending: Optional[Callable[..., Awaitable[List[Any]]]] = None,
-    _stager_factory: Optional[Callable[..., Any]] = None,
-    on_converted: Optional[Callable[[], Awaitable[None]]] = None,
-) -> Dict[str, Any]:
-    """Enrich ONE USER_ARCHIVE resource. Returns ``{"enriched": n, "pending": m}``
-    (plus ``"skipped"`` when the mailbox can't be resolved). Never raises for the
-    ordinary "no archive / no permission / nothing to do" cases — those skip
-    gracefully so the bulk loop keeps going."""
-    load = _load_pending or pending_archive_rows
-    resolve = resolve_primary_mailbox_id or archive_graph.get_primary_mailbox_id
-    post = post_json or post_json_no_auth
+async def _locked(session, row):
+    """The stored row, or None when it is gone or not the one that was read."""
+    now = await session.get(SnapshotItem, row.id, with_for_update=True)
+    return now if now is not None and not now.is_deleted and now.blob_path == row.blob_path else None
 
-    # ── rows still needing enrichment (detached; loaded columns stay readable) ──
-    async with session_factory() as session:
-        rows = await load(session, resource.id)
-        try:
-            session.expunge_all()
-        except Exception:  # noqa: BLE001 - fakes/detached sessions
-            pass
-    pending = [
-        r for r in rows
-        if ae.needs_enrichment(getattr(r, "extra_data", None) or {})
-    ]
-    if not pending:
-        return {"enriched": 0, "pending": 0}
 
-    # ── resolve the user's PRIMARY mailbox (the only one we can stage into) ──
-    meta = dict(getattr(resource, "extra_data", None) or {})
-    user_id = meta.get("user_id")
-    primary_id = meta.get("primary_mailbox_id")
-    if not primary_id and user_id:
-        primary_id = await resolve(gc, user_id)
-    if not (user_id and primary_id):
-        return {"enriched": 0, "pending": len(pending), "skipped": "no_primary_mailbox"}
+async def _publish(session_factory, row, parsed, files):
+    """The preview and its files in one transaction. (name, extra_data) as stored."""
+    async with session_factory() as s:
+        stored = await _locked(s, row)
+        if stored is None:
+            return None
+        if not (stored.extra_data or {}).get("raw"):     # else somebody was first: its files are in use already
+            await s.execute(delete_archive_attachments_stmt(stored.snapshot_id, stored.external_id))
+            for plan, path in files:
+                s.add(_attachment_row(stored, plan, path))
+            kept = {k: v for k, v in (stored.extra_data or {}).items() if k not in ("fts_failed", "fts_version")}
+            stored.extra_data, stored.name = {**kept, **parsed.patch}, parsed.name
+        result = stored.name, dict(stored.extra_data)
+        await s.commit()
+        return result
 
-    folder_name = f"_TMvault_enrich_{str(resource.id)[:8]}_{_uuid.uuid4().hex[:6]}"
-    factory = _stager_factory or _build_stager
-    stager = factory(
-        gc=gc, user_id=user_id, primary_id=primary_id, folder_name=folder_name,
-        download_blob=download_blob, batch_size=batch_size,
-        worker_id=worker_id, post_json=post,
-    )
 
-    async def _apply(row, name, patch):
-        # Attachments follow the MAILBOX model: the row stays lean (contentBytes
-        # stripped) while each fileAttachment's real bytes are stored as their
-        # own blob + a sibling ARCHIVE_ATTACHMENT row (like EMAIL_ATTACHMENT), so
-        # export inlines them through the unchanged mail attachment path. Bytes
-        # are still live in ``patch.raw.attachments[i].contentBytes`` here, just
-        # before the strip — decode + upload them now.
-        raw = patch.get("raw") or {}
-        plans = plan_archive_attachments(raw.get("attachments"))
-        async with session_factory() as s:
-            db_row = await s.get(SnapshotItem, row.id)
-            if db_row is None:
-                return
-            if plans and upload_attachment is not None:
-                from shared.azure_storage import azure_storage_manager
-                # Idempotent on forced re-enrich: drop prior siblings first.
-                try:
-                    await s.execute(delete_archive_attachments_stmt(db_row.snapshot_id, db_row.external_id))
-                except Exception as e:  # noqa: BLE001 - fakes without execute()
-                    print(f"[{worker_id}] archive attachment cleanup skipped: {type(e).__name__}")
-                container = azure_storage_manager.get_container_name(str(db_row.tenant_id), ARCHIVE_WORKLOAD)
-                for p in plans:
-                    # Key the blob by content hash (att_<hash40>) exactly like the
-                    # mail worker (workers/backup-worker/main.py:9294). The raw
-                    # external_id::att_id runs ~320 chars — two Graph ids joined —
-                    # which overflows SeaweedFS's 255-byte filer-segment limit and
-                    # makes every PutObject fail with InternalError (silent: bytes
-                    # never land, /content returns source:none). Content-hash keys
-                    # are short, safe, and dedup-aligned.
-                    blob_path = azure_storage_manager.build_blob_path(
-                        str(db_row.tenant_id), str(resource.id), str(db_row.snapshot_id),
-                        f"att_{p['content_hash'][:40]}",
-                    )
-                    up = await upload_attachment(db_row.tenant_id, p["content_hash"], container, blob_path, p["data"])
-                    # Dedup-aware: on a dedup_hit the uploader writes NOTHING new
-                    # and returns the EXISTING blob's path (different from the one
-                    # we built). Store the path the bytes ACTUALLY live at, exactly
-                    # like EMAIL_ATTACHMENT (workers/backup-worker/main.py:9328) —
-                    # else the row points at a never-written key and /content
-                    # returns source:none.
-                    if isinstance(up, dict) and up.get("blob_path"):
-                        blob_path = up["blob_path"]
-                    s.add(SnapshotItem(
-                        id=_uuid.uuid4(),
-                        snapshot_id=db_row.snapshot_id,
-                        tenant_id=db_row.tenant_id,
-                        external_id=f"{db_row.external_id}::{p['att_id']}",
-                        parent_external_id=db_row.external_id,
-                        item_type=ARCHIVE_ATTACHMENT_TYPE,
-                        name=p["name"],
-                        folder_path=db_row.folder_path,
-                        content_hash=p["content_hash"],
-                        content_checksum=p["content_hash"],
-                        content_size=len(p["data"]),
-                        blob_path=blob_path,
-                        backend_id=db_row.backend_id,
-                        extra_data={
-                            "parent_item_id": db_row.external_id,
-                            "attachment_kind": "fileAttachment",
-                            "content_type": p["content_type"],
-                            "is_inline": p["is_inline"],
-                            "content_id": p["content_id"],
-                        },
-                    ))
-            # Keep the persisted raw lean — the heavy bytes now live in blobs.
-            for a in (raw.get("attachments") or []):
-                if isinstance(a, dict):
-                    a.pop("contentBytes", None)
-            ed = dict(db_row.extra_data or {})
-            ed.update(patch)
-            db_row.extra_data = ed
-            db_row.name = name
+async def _give_up(session_factory, row, reason) -> None:
+    """Remembered until PARSER_VERSION grows, so that opening the archive does not read the blob again and again."""
+    from shared.archive_fts import PARSER_VERSION
+    async with session_factory() as s:
+        stored = await _locked(s, row)
+        if stored is not None and not (stored.extra_data or {}).get("raw"):
+            stored.extra_data = {**(stored.extra_data or {}), "enrich_status": ae.FAILED, "fts_failed": reason, "fts_version": PARSER_VERSION}
             await s.commit()
 
-    n = await ae.enrich_items(stager, pending, _apply, on_converted=on_converted)
-    return {"enriched": n, "pending": len(pending)}
 
-
-async def resume_after_cooldown(run):
-    """Run ``run()`` (one resource's conversion); when Microsoft's cooldown holds a request
-    (ProviderDeferred, nothing sent), wait the asked time and run again. Converted emails are
-    saved, so each run resumes with what is left. Bounded: ARCHIVE_ENRICH_COOLDOWN_RESUMES runs
-    more (default 20), each wait capped at ARCHIVE_ENRICH_MAX_WAIT_S (900 s); past that the hold is raised."""
-    from shared.provider_admission import ProviderDeferred
-    resumes = int(os.getenv("ARCHIVE_ENRICH_COOLDOWN_RESUMES", "20"))
-    for attempt in range(resumes + 1):
+async def convert(row, *, session_factory, names, worker_id="enrich"):
+    """(name, extra_data) as stored; None: no preview (now, or with this parser). Raises when storage or the database fail:
+    the row is as before, and the next request tries again. ``names``: Exchange's internal addresses met so far -> SMTP."""
+    from shared import archive_fts
+    from shared.azure_storage import azure_storage_manager as manager, with_item_resource
+    shard = manager.get_shard_for_item(await with_item_resource(row))
+    blob = await shard.download_blob(manager.get_container_name(str(row.tenant_id), ARCHIVE_WORKLOAD), row.blob_path) if row.blob_path else None
+    if not blob:
+        print(f"[{worker_id}] [ARCHIVE_PREVIEW] item {row.id}: its stored copy could not be read")
+        return None
+    with tempfile.TemporaryDirectory(prefix="tmvault-archive-") as directory:
         try:
-            return await run()
-        except ProviderDeferred as held:
-            if attempt == resumes:
-                raise
-            wait = min(float(os.getenv("ARCHIVE_ENRICH_MAX_WAIT_S", "900")), max(1.0, held.retry_after or 5.0))
-            print(f"[archive_enrich] Microsoft cooldown: resuming in {wait:.0f}s ({attempt + 1}/{resumes})")
-            await asyncio.sleep(wait)
+            parsed = await asyncio.to_thread(archive_fts.enrich_from_blob, blob, spill_dir=directory, dn_cache=names)
+        except archive_fts.FtsParseError as exc:
+            damaged = bool(row.content_hash) and hashlib.sha256(blob).hexdigest() != row.content_hash
+            # Reason and size only: the detail may quote the item.
+            print(f"[{worker_id}] [ARCHIVE_PREVIEW] item {row.id}: no preview, {exc.reason}, {len(blob)} bytes"
+                  + (", not the bytes that were backed up" if damaged else ""))
+            if not damaged:
+                await _give_up(session_factory, row, exc.reason)
+            return None
+        del blob
+        files = [(plan, await _store_file(shard, row, plan)) for plan in parsed.attachments]
+        return await _publish(session_factory, row, parsed, files)
 
 
-async def enrich_selected(items, *, session_factory, graph_client_for, download_blob,
-                          upload_attachment_for=None, **engine_kw) -> int:
-    """EXPORT enriches its own selection, now: :func:`enrich_resource` over exactly the
-    un-enriched ARCHIVE_ITEM rows of ``items`` (never the whole archive), then the staged
-    raw/name are set on ``items`` as committed values (the caller's session stays clean) so
-    the enriched mail path converts them to EML/MBOX/PST. Without it an export waited on an
-    enrichment-worker TM does not deploy and skipped every archive item. ``download_blob``
-    must read the row's own ``blob_path`` (reuse/overlay rows keep a prior snapshot's key).
-    A resource that cannot be staged is logged; its rows stay un-enriched. Never raises.
-    Returns the rows enriched."""
+async def convert_rows(rows, *, session_factory, worker_id="enrich", on_converted=None, names=None) -> Dict[Any, tuple]:
+    """{row id: (name, extra_data)} of the rows that are readable now. One bad row never stops the others."""
+    slots, large, names, done = asyncio.Semaphore(CONCURRENCY), asyncio.Semaphore(1), {} if names is None else names, {}
+
+    async def one(row):
+        async with (large if (row.content_size or 0) > LARGE else slots):
+            try:
+                result = await convert(row, session_factory=session_factory, names=names, worker_id=worker_id)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[{worker_id}] [ARCHIVE_PREVIEW] item {row.id}: {type(exc).__name__}: {exc}")
+                return
+            if result is not None:
+                done[row.id] = result
+                if on_converted is not None:
+                    await on_converted()
+    await asyncio.gather(*(one(row) for row in rows))
+    return done
+
+
+# ── somebody opened an archive ─────────────────────────────────────────────
+async def enrich_page(session_factory, resource_id, item_ids=None, *, worker_id="enrich") -> tuple:
+    """Convert the items somebody looks at. (how many, the snapshots they are in: enrich_snapshot does the rest).
+    Without ``item_ids`` (a request of an earlier build): nothing yet, and all snapshots of the archive."""
+    async with session_factory() as s:
+        if not item_ids:
+            return 0, list((await s.scalars(select(Snapshot.id).where(Snapshot.resource_id == resource_id)
+                                            .order_by(Snapshot.created_at.desc()))).all())
+        rows = list((await s.scalars(select(SnapshotItem).join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id).where(
+            SnapshotItem.id.in_([_uuid.UUID(str(i)) for i in item_ids]), Snapshot.resource_id == resource_id,
+            SnapshotItem.item_type == ARCHIVE_ITEM_TYPE))).all())
+        s.expunge_all()
+    rows = [row for row in rows if ae.needs_enrichment(row.extra_data)]
+    done = await convert_rows(rows, session_factory=session_factory, worker_id=worker_id)
+    return len(done), list(dict.fromkeys(row.snapshot_id for row in rows))
+
+
+async def enrich_snapshot(session_factory, snapshot_id, *, worker_id="enrich") -> int:
+    """Convert what is left of one snapshot, so that the archive sorts by date and is searched as a whole. Once per item:
+    a snapshot without such items costs one read of its rows, and nobody asks for it (nudge_enrichment)."""
+    after, count, names = "", 0, {}
+    while True:
+        async with session_factory() as s:
+            rows = list((await s.scalars(pending_rows_stmt(snapshot_id, after=after))).all())
+            s.expunge_all()
+        if not rows:
+            return count
+        count += len(await convert_rows(rows, session_factory=session_factory, worker_id=worker_id, names=names))
+        after = rows[-1].external_id
+
+
+# ── somebody exports from an archive ───────────────────────────────────────
+async def enrich_selected(items, *, session_factory, worker_id="export", on_converted=None) -> int:
+    """Convert the ARCHIVE_ITEM rows of ``items`` that have no message yet, an earlier failure included, and set it on them
+    as committed values (the caller's session stays clean). Never raises: what stays without is the export's to name."""
     from sqlalchemy.orm.attributes import set_committed_value
-    from shared.models import Resource
-    pending = [it for it in items or [] if getattr(it, "item_type", None) == ARCHIVE_ITEM_TYPE
-               and not (getattr(it, "extra_data", None) or {}).get("raw")]
-    if not pending:
-        return 0
-    by_resource: Dict[Any, List[Any]] = {}
-    resources: Dict[Any, Any] = {}
-    snap_to_rid: Dict[Any, Any] = {}
-    enriched = 0
-    try:
-        async with session_factory() as s:
-            for it in pending:
-                if it.snapshot_id not in snap_to_rid:
-                    snap = await s.get(Snapshot, it.snapshot_id)
-                    snap_to_rid[it.snapshot_id] = getattr(snap, "resource_id", None)
-                rid = snap_to_rid[it.snapshot_id]
-                if rid is not None:
-                    by_resource.setdefault(rid, []).append(it)
-            for rid in by_resource:
-                resources[rid] = await s.get(Resource, rid)
-            try:
-                s.expunge_all()
-            except Exception:  # noqa: BLE001 - fakes
-                pass
-        for rid, rows in by_resource.items():
-            resource = resources.get(rid)
-            if resource is None:
-                continue
-            async def _still_pending(_s, _rid, rows=rows):
-                # Each pass converts only what is still unconverted (converted rows are saved).
-                left = []
-                for r in rows:
-                    row = await _s.get(SnapshotItem, r.id)
-                    if row is None or not (row.extra_data or {}).get("raw"):
-                        left.append(r)
-                return left
-
-            async def _one_pass(resource=resource, _still_pending=_still_pending):
-                return await enrich_resource(
-                    session_factory=session_factory, resource=resource,
-                    gc=await graph_client_for(resource), download_blob=download_blob,
-                    upload_attachment=upload_attachment_for(resource) if upload_attachment_for else None,
-                    _load_pending=_still_pending, **engine_kw)
-            try:
-                # A Microsoft cooldown pauses the conversion and resumes it (bounded passes)
-                # instead of ending a large archive export PARTIAL.
-                res = await resume_after_cooldown(_one_pass)
-                enriched += res.get("enriched", 0)
-            except Exception as e:  # noqa: BLE001 - the export goes on without these rows
-                print(f"[archive_enrich] export staging failed for resource {rid}: {type(e).__name__}: {e}")
-        async with session_factory() as s:
-            for it in pending:
-                row = await s.get(SnapshotItem, it.id)
-                if row is not None and (row.extra_data or {}).get("raw"):
-                    set_committed_value(it, "extra_data", dict(row.extra_data))
-                    set_committed_value(it, "name", row.name)
-    except Exception as e:  # noqa: BLE001 - never break the export
-        print(f"[archive_enrich] export enrichment skipped: {type(e).__name__}: {e}")
-    return enriched
-
+    rows = [it for it in items or [] if getattr(it, "item_type", None) == ARCHIVE_ITEM_TYPE and not (it.extra_data or {}).get("raw")]
+    done = await convert_rows(rows, session_factory=session_factory, worker_id=worker_id, on_converted=on_converted)
+    for it in rows:
+        if it.id in done:
+            name, extra = done[it.id]
+            set_committed_value(it, "name", name)
+            set_committed_value(it, "extra_data", extra)
+    if len(done) < len(rows):
+        print(f"[{worker_id}] [ARCHIVE_EXPORT] {len(rows) - len(done)}/{len(rows)} archive items could not be converted; they are listed as failed")
+    return len(done)

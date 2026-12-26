@@ -3,9 +3,9 @@
 Rehearsal VM (seaweedfs, no enrichment-worker): ``[ARCHIVE_EXPORT] 9409/9409 archive items not
 yet enriched — skipped`` and the export held 0 items; the leftover raw read then looked in
 ``backup-files-<tenant>`` although archive blobs live in ``backup-archive-<tenant>``. The export
-must stage its own un-enriched selection (reading each row's own blob_path from the archive
-container, a prior snapshot's key included) and convert it. Only the Graph staging and the
-object store are faked; enrich_selected / enrich_resource / the restore-worker edges are real.
+must convert its own un-enriched selection from the stored blobs (reading each row's own blob_path
+from the archive container, a prior snapshot's key included). Only the database and the object store
+are faked; the parser, enrich_selected and the restore-worker edges are real.
 
 restore-worker has a hyphen in its dir name, so main.py is loaded via importlib."""
 from __future__ import annotations
@@ -36,9 +36,14 @@ try:
 except Exception as exc:  # pragma: no cover
     pytest.skip(f"restore-worker module failed to import: {exc}", allow_module_level=True)
 
-from shared import archive_enrichment, azure_storage  # noqa: E402
+sys.path.insert(0, str(_ROOT / "tests" / "shared"))
+from fts_writer import frame, ustr  # noqa: E402
+from shared import azure_storage  # noqa: E402
 from shared.azure_storage import azure_storage_manager  # noqa: E402
 from shared.models import SnapshotItem  # noqa: E402
+
+
+BLOB = frame(ustr(0x0037001F, "Board pack") + ustr(0x1000001F, "hi"))
 
 
 class _Session:
@@ -54,14 +59,15 @@ class _Session:
     def expunge_all(self):
         pass
 
-    async def get(self, model, key):
+    async def get(self, model, key, **kw):
         return self.store.get((model.__name__, key))
 
     def add(self, obj):
         self.store.setdefault("added", []).append(obj)
 
     async def execute(self, stmt):
-        raise RuntimeError("no SQL in this unit test")
+        if type(stmt).__name__ != "Delete":     # the files of an earlier conversion
+            raise RuntimeError("no SQL in this unit test")
 
     async def commit(self):
         pass
@@ -88,7 +94,7 @@ def archive(monkeypatch):
     # A reuse row: listed under the current point, bytes under the PRIOR snapshot's key.
     blob_path = f"{tenant}/{resource_id}/{prior_sid}/AAMk-1"
     container = azure_storage_manager.get_container_name(str(tenant), "archive")
-    store = _Store({(container, blob_path): b"opaque-mapi"})
+    store = _Store({(container, blob_path): BLOB})
     item = SnapshotItem(id=uuid.uuid4(), snapshot_id=sid, tenant_id=tenant, item_type="ARCHIVE_ITEM",
                         external_id="AAMk-1", name="Email", folder_path="Inbox", blob_path=blob_path,
                         extra_data={"kind": "Email", "mapi_type": "IPM.Note"})
@@ -100,20 +106,6 @@ def archive(monkeypatch):
     db = {("Snapshot", sid): SimpleNamespace(resource_id=resource_id), ("Resource", resource_id): resource,
           ("Tenant", tenant): SimpleNamespace(id=tenant, external_tenant_id="ext"),
           ("SnapshotItem", item.id): db_row}
-    staged = []
-
-    class _Stager:
-        def __init__(self, download_blob):
-            self.download_blob = download_blob
-
-        async def stage_and_map(self, items):
-            for it in items:
-                blob = await self.download_blob(it)
-                if blob:
-                    staged.append(blob)
-                    yield it, {"id": "scratch-1", "subject": "Board pack", "body": {"content": "hi"}}
-
-    monkeypatch.setattr(archive_enrichment, "_build_stager", lambda **kw: _Stager(kw["download_blob"]))
     # This fixture has no SQL engine. Mirror its snapshot in the routing cache.
     # The uncached lookup runs against PostgreSQL in test_item_shard_routing_postgres.
     monkeypatch.setitem(azure_storage._SNAPSHOT_RESOURCE, (str(tenant), str(sid)), resource_id)
@@ -128,15 +120,15 @@ def archive(monkeypatch):
     monkeypatch.setattr(_rw, "async_session_factory", lambda: _Session(db))
     worker = _rw.RestoreWorker()
 
-    async def _gc(tenant_row):
-        return object()
+    async def _no_graph(tenant_row):
+        raise AssertionError("an archive export never talks to Microsoft")
 
-    monkeypatch.setattr(worker, "get_graph_client", _gc)
-    return SimpleNamespace(worker=worker, item=item, db_row=db_row, db=db, store=store, staged=staged,
+    monkeypatch.setattr(worker, "get_graph_client", _no_graph)
+    return SimpleNamespace(worker=worker, item=item, db_row=db_row, db=db, store=store,
                            container=container, blob_path=blob_path, sid=sid)
 
 
-async def test_eml_export_stages_unenriched_archive_items_and_converts_them(archive, monkeypatch):
+async def test_eml_export_converts_unenriched_archive_items(archive, monkeypatch):
     import mail_export
     seen = {}
 
@@ -157,13 +149,12 @@ async def test_eml_export_stages_unenriched_archive_items_and_converts_them(arch
         _Session(archive.db), [archive.item], {"jobId": str(uuid.uuid4()), "snapshotIds": [str(archive.sid)]},
         {"exportFormat": "EML"})
     assert archive.store.reads == [(archive.container, archive.blob_path)]
-    assert archive.staged == [b"opaque-mapi"]
     assert [it.external_id for it in seen["items"]] == ["AAMk-1"]
     assert seen["items"][0].extra_data["raw"]["subject"] == "Board pack"
     assert res["exported_count"] == 1
 
 
-async def test_pst_export_stages_unenriched_archive_items_before_the_pst_stream(archive, monkeypatch):
+async def test_pst_export_converts_unenriched_archive_items_before_the_pst_stream(archive, monkeypatch):
     import pst_export
     seen = {}
 
@@ -191,22 +182,19 @@ async def test_pst_export_stages_unenriched_archive_items_before_the_pst_stream(
     assert res["exported_count"] == 1
 
 
-async def test_an_archive_item_staging_could_not_convert_fails_reading_the_archive_container(archive, monkeypatch):
-    """Staging unavailable (Graph down): the row is still un-enriched and falls to the generic zip
-    loop, which must read its bytes from backup-archive-<tenant> (it read backup-files-<tenant> and
+async def test_an_archive_item_the_parser_cannot_read_fails_reading_the_archive_container(archive, monkeypatch):
+    """The row stays without a message and falls to the generic zip loop, which must read its bytes from backup-archive-<tenant> (it read backup-files-<tenant> and
     reported 'blob missing') and count it failed, never as exported."""
-    async def _graph_down(tenant_row):
-        raise RuntimeError("graph down")
-
-    monkeypatch.setattr(archive.worker, "get_graph_client", _graph_down)
+    archive.store.blobs[(archive.container, archive.blob_path)] = b"not a mail"
     res = await archive.worker.export_as_zip(
         _Session(archive.db), [archive.item], {"jobId": str(uuid.uuid4()), "snapshotIds": [str(archive.sid)]},
         {"exportFormat": "EML"})
-    assert archive.store.reads == [(archive.container, archive.blob_path)]
+    assert set(archive.store.reads) == {(archive.container, archive.blob_path)}
     assert (res["exported_count"], res["failed_count"]) == (0, 1)
+    assert archive.store.blobs[(archive.container, archive.blob_path)] == b"not a mail"     # kept for a restore
 
 
-async def test_archive_items_staging_could_not_convert_count_as_failed_next_to_converted_ones(archive, monkeypatch):
+async def test_archive_items_without_bytes_count_as_failed_next_to_converted_ones(archive, monkeypatch):
     """One item converts, one has no bytes left: the export carries the first and reports the second
     failed instead of silently shipping a short file as a clean success."""
     import mail_export

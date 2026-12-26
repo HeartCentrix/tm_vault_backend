@@ -2661,7 +2661,7 @@ class RestoreWorker:
         # item_types={"EMAIL_ATTACHMENT"} so sibling-snapshot resolution and
         # DISTINCT ON external_id newest-wins behave identically to the main
         # stream.
-        # Archive rows convert only once enriched: stage the selection's un-enriched ones now,
+        # Archive rows are exported from their converted message: convert the selection's others now,
         # before the attachment index (enrichment adds ARCHIVE_ATTACHMENT rows) and the stream.
         if snapshot_ids_stream and ("ARCHIVE_ITEM" in pst_include_types or "Archive" in (wl or [])):
             try:
@@ -2682,7 +2682,7 @@ class RestoreWorker:
                 async for _batch in _archive_batches():
                     await self._enrich_archive_for_export(_batch, on_converted=_tick)
             except Exception as _arc_exc:
-                print(f"[{self.worker_id}] [ARCHIVE_EXPORT] staging pass failed (non-fatal): "
+                print(f"[{self.worker_id}] [ARCHIVE_EXPORT] conversion pass failed (non-fatal): "
                       f"{type(_arc_exc).__name__}: {_arc_exc}", flush=True)
 
         attachment_index = {}
@@ -2905,14 +2905,10 @@ class RestoreWorker:
         # types). EMAIL_ATTACHMENT rows are not exported on their own — their
         # bytes are embedded in the parent EML via _build_eml_for_item.
         from shared.config import settings as _mail_export_settings
-        # ARCHIVE_ITEM rides the mail path: enrichment stores the Graph message
-        # JSON inline on extra_data.raw (exactly like USER_MAIL), and
-        # mail_fetch.fetch_message reads that inline raw first — so an enriched
-        # archive item builds an EML/MBOX identically, never touching its opaque
-        # blob. Un-enriched archive rows have no raw yet → skip them (they export
-        # once the enrichment service has staged them; we NUDGE that enrichment
-        # below so a re-export succeeds — browse does the same in snapshot-service).
-        # We DON'T silently include them — that would emit empty EMLs.
+        # ARCHIVE_ITEM rides the mail path: its message is on extra_data.raw (like
+        # USER_MAIL), and mail_fetch.fetch_message reads that first. Rows without one
+        # are converted from their stored blob here, now; what cannot be converted is
+        # named as failed in the manifest, never exported as an empty EML.
         _MAIL_V2_TYPES = {"EMAIL", "EMAIL_ATTACHMENT", "ARCHIVE_ITEM", "ARCHIVE_ATTACHMENT"}
         _requested = ((spec or {}).get("exportFormat") or (message or {}).get("exportFormat") or "").upper()
         _companions = {"CALENDAR_EVENT", "USER_CONTACT"} if _requested in {"EML", "MBOX"} else set()
@@ -2930,24 +2926,6 @@ class RestoreWorker:
         await self._enrich_archive_for_export(items, on_converted=self._archive_conversion_progress(
             message.get("jobId"), _to_convert) if _to_convert else None)
         _email_items = [it for it in items if _is_exportable_mail(it)]
-        # Un-enriched archive rows can't be exported (opaque blob only) → they get
-        # skipped above (not in _email_items). Nudge preview-enrichment for them so
-        # a re-export after the preview builds succeeds instead of them staying
-        # un-enriched forever. All the detect+skip-log+nudge logic lives in the
-        # tested helper (shared/archive_enrichment.py::nudge_unenriched_export);
-        # best-effort — a nudge failure must never break the export producing output.
-        try:
-            from shared import archive_enrichment as _arch_eng
-            await _arch_eng.nudge_unenriched_export(
-                items, session, message_bus.publish,
-                log=lambda _skip, _tot: print(
-                    f"[{self.worker_id}] [ARCHIVE_EXPORT] {_skip}/{_tot} archive items "
-                    f"not yet enriched — skipped this export (will export once their "
-                    f"preview is built)", flush=True),
-            )
-        except Exception as _e:  # noqa: BLE001
-            print(f"[{self.worker_id}] [ARCHIVE_EXPORT] enrich nudge skipped "
-                  f"(non-fatal): {type(_e).__name__}", flush=True)
         if (
             _mail_export_settings.EXPORT_MAIL_V2_ENABLED
             and _email_items
@@ -2985,7 +2963,7 @@ class RestoreWorker:
                             _eml_att_index.setdefault(export_mail_key(_att, _parent), []).append(_att)
             for _it in _email_items:
                 _it._email_attachment_items = _eml_att_index.get(export_mail_key(_it), [])
-            # Archive rows staging could not convert are failures, not silently shorter output.
+            # Archive rows that could not be converted are failures, not silently shorter output.
             _unconverted = [it for it in items if it.item_type == "ARCHIVE_ITEM"
                             and not _is_exportable_mail(it)]
             # Mixed Download all selections must still use the requested
@@ -5233,29 +5211,10 @@ class RestoreWorker:
             total, _write, lambda m: print(f"[{self.worker_id}] [ARCHIVE_EXPORT] job={job_id} {m}", flush=True))
 
     async def _enrich_archive_for_export(self, items, on_converted=None) -> int:
-        """Stage the selection's un-enriched ARCHIVE_ITEM rows now so EML/MBOX/PST can convert them
-        (shared.archive_enrichment.enrich_selected). TM runs no enrichment-worker: an export that
-        waited on one skipped every archive item. Never raises."""
+        """Make the selection's archive items readable from their stored blobs (shared.archive_enrichment). Never raises."""
         from shared import archive_enrichment
-        from shared.azure_storage import upload_blob_with_dedup
-
-        async def _graph_client(resource):
-            async with async_session_factory() as s:
-                tenant = await s.get(Tenant, resource.tenant_id)
-            return await self.get_graph_client(tenant)
-
-        def _upload_for(resource):
-            shard = azure_storage_manager.get_shard_for_resource(str(resource.id), str(resource.tenant_id))
-
-            async def _upload(tenant_id, content_hash, container, blob_path, data):
-                return await upload_blob_with_dedup(tenant_id, content_hash, container, blob_path, data,
-                                                    shard, max_retries=3)
-            return _upload
-
         return await archive_enrichment.enrich_selected(
-            items, session_factory=async_session_factory, graph_client_for=_graph_client,
-            download_blob=self._download_archive_blob, upload_attachment_for=_upload_for,
-            worker_id=self.worker_id, on_converted=on_converted)
+            items, session_factory=async_session_factory, worker_id=self.worker_id, on_converted=on_converted)
 
     async def _download_archive_blob(self, item: SnapshotItem) -> Optional[bytes]:
         """Fetch an ARCHIVE_ITEM's OPAQUE MAPI blob from the dedicated ``archive``

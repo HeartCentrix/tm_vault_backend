@@ -95,7 +95,8 @@ data:
   # Archive preview: opening a user's archive asks enrichment-worker to make previews.
   # "false" here and enrichment-worker at 0 replicas turns previews off (guide, Part C).
   ARCHIVE_ENRICH_NUDGE_ENABLED: "true"
-  # Background sweep of every user's archive: off, so items are staged only when someone opens one.
+  # Without meaning since previews are made from the stored copy. Keep it "false": after a rollback the earlier
+  # enrichment-worker would copy every user's archive through that user's own mailbox.
   ENRICH_BULK_ENABLED: "false"
   # 90→75 2026-08-18 (Jason): the MS autoexpanded-archive listing regression
   # caps reachable coverage at ~76.8% (856k/1.11M); 75 accepts honest
