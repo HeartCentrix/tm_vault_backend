@@ -18,11 +18,11 @@ import tempfile
 import uuid as _uuid
 from typing import Any, Dict, List
 
-from sqlalchemy import Integer, cast, delete as _sa_delete, func, or_, select
+from sqlalchemy import Integer, cast, delete as _sa_delete, func, or_, select, text
 
 from shared import archive_enrich as ae
 from shared.json_projection import readable_json
-from shared.models import Snapshot, SnapshotItem
+from shared.models import Resource, ResourceType, Snapshot, SnapshotItem
 
 ARCHIVE_ITEM_TYPE = "ARCHIVE_ITEM"
 ARCHIVE_ATTACHMENT_TYPE = "ARCHIVE_ATTACHMENT"
@@ -242,6 +242,38 @@ async def enrich_snapshot(session_factory, snapshot_id, *, worker_id="enrich") -
             return count
         count += len(await convert_rows(rows, session_factory=session_factory, worker_id=worker_id, names=names))
         after = rows[-1].external_id
+
+
+# ── what earlier builds left behind ────────────────────────────────────────
+async def preview_copies_among(session, mail_resource, messages) -> set:
+    """Ids of the ``messages`` (Recoverable Items of a mailbox) that are deleted copies of archive mail made by an earlier
+    build to read it. Their mark: that build stored the copy as Exchange showed it, so its Message-ID and the second it was
+    made are on the archive item of the same user. The user's own mail of the same Message-ID was made at another time.
+    Asked only about mail that was made an hour or more after it was received. Bounded: the rows of a big converted archive
+    take long to read, then the statement ends and the caller keeps everything."""
+    from datetime import datetime, timedelta
+
+    def late(m):
+        try:
+            made, received = (datetime.fromisoformat(m[k]) for k in ("createdDateTime", "receivedDateTime"))
+            return bool(m.get("internetMessageId")) and made - received >= timedelta(hours=1)
+        except (KeyError, TypeError, ValueError):
+            return False
+    asked: Dict[tuple, set] = {}
+    for m in filter(late, messages):
+        asked.setdefault((m["internetMessageId"], m["createdDateTime"]), set()).add(str(m["id"]))
+    owner = getattr(mail_resource, "parent_resource_id", None)
+    if not asked or owner is None:
+        return set()
+    await session.execute(text("SET LOCAL statement_timeout = '60s'"))
+    ed = readable_json(SnapshotItem.extra_data)
+    message_id, made = (ed[("raw", k)].as_string() for k in ("internetMessageId", "createdDateTime"))
+    found = await session.execute(
+        select(message_id, made).join(Snapshot, Snapshot.id == SnapshotItem.snapshot_id).join(Resource, Resource.id == Snapshot.resource_id)
+        .where(Resource.parent_resource_id == owner, Resource.type == ResourceType.USER_ARCHIVE,
+               SnapshotItem.item_type == ARCHIVE_ITEM_TYPE, ed["enrich_status"].as_string() == ae.ENRICHED,
+               ed["enrich_source"].as_string().is_(None), message_id.in_({i for i, _ in asked})))
+    return set().union(*(asked.get(tuple(row), ()) for row in found))
 
 
 # ── somebody exports from an archive ───────────────────────────────────────

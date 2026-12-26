@@ -128,7 +128,7 @@ async def box(monkeypatch):
         degraded.append(reason)
     fake.get_sla_policy, fake._stamp_snapshot_degraded = get_sla_policy, stamp
     for name in ("_list_secondary_mail", "_read_secondary_messages", "_persist_tier1_mail_items",
-                 "_backup_message_attachments"):
+                 "_backup_message_attachments", "_without_preview_copies", "_note_mail_exclusions"):
         setattr(fake, name, getattr(w.BackupWorker, name).__get__(fake))
     resource = SimpleNamespace(id=rid, external_id="u1:mail", extra_data={"user_id": "u1"})
     clock = [datetime(2026, 12, 11, 10)]
@@ -177,7 +177,11 @@ async def box(monkeypatch):
                 "SELECT metadata->'raw' FROM snapshot_items WHERE external_id = :m AND item_type = 'EMAIL' "
                 "ORDER BY created_at DESC LIMIT 1"), {"m": mid})).scalar()
 
-    yield SimpleNamespace(run=run, graph=graph, policy=policy, stored_raw=stored_raw)
+    async def noted():
+        async with factory() as session:
+            return (await session.execute(text("SELECT extra_data->'mail_source_exclusions' FROM snapshots ORDER BY created_at DESC LIMIT 1"))).scalar()
+
+    yield SimpleNamespace(run=run, graph=graph, policy=policy, stored_raw=stored_raw, noted=noted)
     await engine.dispose()
 
 
@@ -256,3 +260,26 @@ async def test_unreadable_recoverable_root_settles_partial(box):
     box.graph.tree_error = RuntimeError("503 Service Unavailable")
     out = await box.run()
     assert out.rows == {} and out.degraded and "Recoverable Items" in out.degraded[0]
+
+
+async def test_our_own_deleted_copies_of_archive_mail_are_not_backed_up_as_mail_but_named(box, monkeypatch):
+    """Real Microsoft 2026-12-26: 851 copies an earlier build made to preview an archive were stored as new mail."""
+    import shared.archive_enrichment as eng
+    box.graph.folders["RF-del"] = [msg("mine", "1"), msg("copy", "1")]
+    asked = []
+
+    async def among(session, resource, messages):
+        asked.append(sorted(m["id"] for m in messages))
+        return {"copy"} & {m["id"] for m in messages}
+    monkeypatch.setattr(eng, "preview_copies_among", among)
+    first = await box.run()
+    assert set(first.rows) == {"mine"} and not first.degraded and "copy" not in first.uploads
+    assert [c for c in first.calls if c[0] == "get"] == [("get", "u1", "mine")]      # the copy is not even read
+    assert (await box.noted())["vault_preview_copies"]["missing"] == 1
+    again = await box.run()
+    assert set(again.rows) == {"mine"} and asked == [["copy", "mine"], ["copy"]]
+
+    async def slow(*a):
+        raise TimeoutError("statement timeout")
+    monkeypatch.setattr(eng, "preview_copies_among", slow)
+    assert set((await box.run()).rows) == {"mine", "copy"}                           # in doubt it is mail

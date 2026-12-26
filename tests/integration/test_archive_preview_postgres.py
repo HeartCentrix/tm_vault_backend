@@ -255,3 +255,43 @@ def test_nothing_that_reads_archive_items_can_reach_a_mailbox():
         for word in ("graph_client", "archive_graph", "httpx.", "importItem", "mailFolders", "createImportSession"):
             assert word not in code, (path, word)
     assert not (_ROOT / "shared/archive_export.py").exists()
+
+
+# ── what earlier builds left in Recoverable Items ──────────────────────────
+MADE = "2026-12-26T05:03:11Z"
+
+
+@pytest.fixture
+async def mailbox(store):
+    """The user of the archive ``store.resource``: her mail resource."""
+    owner, box = uuid4(), uuid4()
+    async with store.factory.begin() as db:
+        db.add(models.Resource(id=owner, tenant_id=store.tenant, type=models.ResourceType.ENTRA_USER, external_id="u1", display_name="User"))
+        await db.flush()
+        db.add(models.Resource(id=box, tenant_id=store.tenant, type=models.ResourceType.USER_MAIL, external_id="u1:mail", display_name="Mail", parent_resource_id=owner))
+        await db.execute(update(models.Resource).where(models.Resource.id == store.resource).values(
+            type=models.ResourceType.USER_ARCHIVE, parent_resource_id=owner))
+    return SimpleNamespace(id=box, parent_resource_id=owner)
+
+
+def copy(mid, *, message_id="<1@x>", made=MADE, received="2020-01-01T00:00:00Z"):
+    return {"id": mid, "internetMessageId": message_id, "createdDateTime": made, "receivedDateTime": received}
+
+
+async def test_only_our_own_copy_of_an_archive_mail_carries_the_mark(store, disk, mailbox):
+    old_way = {"enrich_status": "enriched", "raw": {"internetMessageId": "<1@x>", "createdDateTime": MADE, "subject": "nul \0"}}
+    await seed(store, disk, [mail()], extra=old_way)
+    new_way = {"enrich_status": "enriched", "enrich_source": "fts", "raw": {"internetMessageId": "<2@x>", "createdDateTime": MADE}}
+    await seed(store, disk, [mail()], extra=new_way)
+    messages = [copy("ours"), copy("ours too"),
+                copy("the user's own", made="2020-01-01T00:00:05Z"), copy("moved by the user", made="2026-12-26T05:03:12Z"),
+                copy("another mail", message_id="<3@x>"), copy("never copied", message_id="<2@x>"),
+                copy("no id", message_id=None), {"id": "id only"}]
+    async with store.factory() as db:
+        assert await eng.preview_copies_among(db, mailbox, messages) == {"ours", "ours too"}
+        assert await eng.preview_copies_among(db, SimpleNamespace(parent_resource_id=uuid4()), messages) == set()      # somebody else
+        assert await eng.preview_copies_among(db, SimpleNamespace(parent_resource_id=None), messages) == set()
+
+
+async def test_ordinary_deleted_mail_costs_no_query(mailbox):
+    assert await eng.preview_copies_among(None, mailbox, [copy("m", made="2020-01-01T00:00:05Z")] * 5) == set()
