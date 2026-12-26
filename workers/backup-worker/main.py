@@ -6411,6 +6411,9 @@ def _chat_exclusion_candidate(raw: dict) -> dict:
     return candidate
 
 
+_PREVIEW_COPIES = "temporary copies of archive mail that TM Vault made to read it; the mail itself is in the archive's backup"
+
+
 class BackupWorker:
     """High-performance backup worker with parallelism and Server-Side Copy"""
 
@@ -9430,7 +9433,7 @@ class BackupWorker:
                     except Exception as e:
                         print(f"[{self.worker_id}] [USER_MAIL] folder tree fetch failed for {user_id}: {e}")
                         folder_tree_full = {}
-                    await self._note_mail_exclusions(snapshot, getattr(folder_tree_full, "excluded", None))
+                    await self._note_left_out_folders(snapshot, folder_tree_full)
                     # The tree reader turns 403/404 into {}: a user without a mailbox is no failure.
                     if not folder_tree_full and await self._note_no_mailbox(graph_client, user_id, snapshot, "USER_MAIL"):
                         return []
@@ -19729,6 +19732,11 @@ class BackupWorker:
             snapshot.extra_data = {**(getattr(snapshot, "extra_data", None) or {}), "no_mailbox": reason}
         return True
 
+    async def _note_left_out_folders(self, snapshot, tree) -> None:
+        """Name the folders of the mailbox that get_mail_folder_tree left out."""
+        await self._note_mail_exclusions(snapshot, getattr(tree, "excluded", None))
+        await self._note_mail_exclusions(snapshot, getattr(tree, "preview_copies", None), "vault_preview_copies", _PREVIEW_COPIES)
+
     async def _note_mail_exclusions(self, snapshot, folders, kind="teams_compliance_copies",
                                     reason="Teams' own copies of chat messages; chats are backed up as chats", **answer) -> bool:
         """Name mailbox ``folders`` ([{path, items}], each counted once) that are not in this snapshot under ``kind`` in
@@ -27490,7 +27498,7 @@ class BackupWorker:
                             f"(no silent empty-mailbox finalize)"
                         )
                         raise
-                    await self._note_mail_exclusions(snapshot, getattr(folder_tree, "excluded", None))
+                    await self._note_left_out_folders(snapshot, folder_tree)
                     if not folder_tree:
                         # get_mail_folder_tree swallows 403/404 silently — common
                         # on shared and room mailboxes whose tenant policy blocks
@@ -31928,6 +31936,24 @@ class BackupWorker:
             out.extend(full)
         return out
 
+    async def _without_preview_copies(self, resource, snapshot, stubs):
+        """``stubs`` without the deleted copies of archive mail that earlier builds put into this mailbox to read it. Any
+        doubt, a slow database included, keeps them: a copy too many, no loss."""
+        from collections import Counter
+        from shared.archive_enrichment import preview_copies_among
+        try:
+            async with async_session_factory() as s:
+                copies = await preview_copies_among(s, resource, stubs)
+        except Exception as exc:
+            print(f"[{self.worker_id}] [USER_MAIL] Recoverable Items: own copies not told apart: {type(exc).__name__}: {exc}")
+            return stubs
+        if copies:
+            by_path = Counter(m.get("_full_folder_path") or "" for m in stubs if str(m["id"]) in copies)
+            if await self._note_mail_exclusions(snapshot, [{"path": p, "items": n} for p, n in by_path.items()],
+                                                "vault_preview_copies", _PREVIEW_COPIES):
+                return [m for m in stubs if str(m["id"]) not in copies]
+        return stubs
+
     async def _usermail_recoverable_tier(self, graph_client: GraphClient, resource: Resource, snapshot: Snapshot,
                                          tenant: Tenant, user_id: str, message: Dict) -> List[tuple]:
         """USER_MAIL's Recoverable Items, when the policy says backup_exchange_recoverable: read and stored
@@ -31944,12 +31970,13 @@ class BackupWorker:
         print(f"[{self.worker_id}] [USER_MAIL] Recoverable Items: reading {resource_progress.label()}")
         # Ids first: the carry compares only id / changeKey / folder, and a recoverable tier is mostly
         # unchanged run to run (Adele: 9,321 messages, 4 s id-only vs 214 s listed in full).
-        listed = await self._list_secondary_mail(graph_client, user_id, "recoverable", "recoverableitemsroot",
-                                                 items, failed, select="id,changeKey,parentFolderId")
+        listed = await self._list_secondary_mail(graph_client, user_id, "recoverable", "recoverableitemsroot", items, failed,
+                                                 select="id,changeKey,parentFolderId,internetMessageId,createdDateTime,receivedDateTime")
         resource_progress.progress(done=0, total=listed)   # messages of the tier settled, of listed
         items, carried = await _carry_unchanged_secondary_mail(
             resource_id=str(resource.id), target_snapshot_id=str(snapshot.id),
             current_job_id=getattr(snapshot, "job_id", None), items=items)
+        items = await self._without_preview_copies(resource, snapshot, items)
         items = await self._read_secondary_messages(graph_client, user_id, items, failed)
         _n, _b, persist_failed = await self._persist_tier1_mail_items(
             graph_client, resource, snapshot, tenant, items, store_attachments=False, count_carried=False)
@@ -32008,7 +32035,7 @@ class BackupWorker:
             print(f"[{self.worker_id}]   [TIER1-MAIL] folder tree empty — non-incremental full scan this run")
             return await self._backup_mailbox_fullwalk(graph_client, resource, snapshot, tenant, message)
 
-        await self._note_mail_exclusions(snapshot, getattr(primary_tree, "excluded", None))
+        await self._note_left_out_folders(snapshot, primary_tree)
         force_full = is_force_full_backup_message(message)
         # Load the saved cursors even on force-full: they are handed to the
         # eviction arm below so a forced bootstrap that FAILS does not leave a

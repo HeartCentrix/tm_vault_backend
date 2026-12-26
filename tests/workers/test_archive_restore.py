@@ -224,7 +224,7 @@ async def test_post_json_no_auth_waits_out_a_429_and_resends(monkeypatch):
     # Real tenant 2026-12-09: archive export staging got 429 (IncomingBytes) mid-run and
     # failed 905 of 1,355 items; a 429 means the import was not taken, so it is resent.
     import httpx
-    import shared.archive_export as ae
+    import archive_restore as ae
     calls, slept = [], []
 
     async def _sleep(s):
@@ -246,7 +246,7 @@ async def test_post_json_no_auth_waits_out_a_429_and_resends(monkeypatch):
 @pytest.mark.asyncio
 async def test_post_json_no_auth_gives_up_after_bounded_429s(monkeypatch):
     import httpx
-    import shared.archive_export as ae
+    import archive_restore as ae
 
     async def _sleep(s):
         pass

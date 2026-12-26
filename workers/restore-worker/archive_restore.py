@@ -19,14 +19,39 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import httpx
 from sqlalchemy import text
 
 from shared import archive_graph
-# Canonical home for the unauth import POST is shared/archive_export.py (both the
-# restore + enrichment paths stage through it). Re-exported here so restore-path
-# callers and test_archive_restore's `ar.post_json_no_auth` keep resolving.
-from shared.archive_export import post_json_no_auth  # noqa: F401
 from shared.restore_passes import ThrottlePasses, item_failed, job_resumed, write_may_have_run
+
+
+async def post_json_no_auth(
+    url: str, body: Dict[str, Any], *, _client_transport: Optional[Any] = None,
+    graph_client=None,
+) -> Dict[str, Any]:
+    """POST JSON to a preauthenticated import URL with NO Authorization header.
+
+    The Import/Export API returns a preauthenticated ``outlook.office365.com``
+    ``importUrl`` whose token is embedded — it must carry NO ``Authorization``
+    header (``GraphClient._post`` always attaches auth + targets
+    ``graph.microsoft.com``, so it is the wrong callable).
+
+    ``_client_transport`` is a test seam (an ``httpx.MockTransport``); production
+    callers omit it and a real network client is used."""
+    timeout = float(os.getenv("ARCHIVE_IMPORT_TIMEOUT_S", "120"))
+    kwargs: Dict[str, Any] = {"timeout": timeout}
+    if _client_transport is not None:
+        kwargs["transport"] = _client_transport
+    async with httpx.AsyncClient(**kwargs) as raw:
+        from shared.provider_http import download_client
+        from shared.graph_ratelimit import resend_on_429
+        client = download_client(raw, graph_client)
+        # A 429 (Exchange IncomingBytes throttle) means the item was not imported: wait Microsoft's
+        # Retry-After and resend, bounded (shared rule for every write to Microsoft).
+        resp = await resend_on_429(lambda: client.post(url, json=body))
+        resp.raise_for_status()
+        return resp.json() if resp.content else {}
 
 
 def resolve_target_mailbox_id(items: List[Any]) -> Optional[str]:

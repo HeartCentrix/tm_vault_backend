@@ -21,6 +21,7 @@ _SAYS_IT = {
     "sharepoint_list": (NONE, "link", "to SharePoint lists"),
     "sharepoint_site": (NONE, "link", "to SharePoint sites"),
     "teams_compliance_copies": (NONE, "folder", "with Teams' own copies of chats"),
+    "vault_preview_copies": (NONE, "folder", "with TM Vault's own temporary copies of archive mail"),
     "cid_not_in_mime": (NONE, "mail", "naming a picture that is not in the mail"),
     "message_gone": (NONE, "mail", "deleted before the attachments were read"),
     "link_kept": (NONE, "link", "attached to mails or events, kept as links"),

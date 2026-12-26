@@ -197,3 +197,14 @@ def test_archive_and_recoverable_roots_keep_the_walk(monkeypatch):
     _patch(monkeypatch, [[_folder("inbox", "Inbox")]], walk=walk, seen=seen)
     asyncio.run(_client().get_mail_folder_tree("u1", well_known_root="archive"))
     assert not seen and walk
+
+
+def test_our_own_preview_folder_is_left_out_with_what_is_below_it_and_named(monkeypatch):
+    """Earlier builds copied archive mail into it for a while; a folder that only looks like it is the user's."""
+    ours, later = "_TMvault_enrich_ab12cd34_ff00aa", "_TMvault_enrich_ab12cd34_1765000000_ff00aa"
+    _patch(monkeypatch, [[_folder("inbox", "Inbox"), _folder("t", ours, total=48), _folder("tc", "Sub", "t"),
+                          _folder("del", "Deleted Items"), _folder("td", later, "del", total=3),
+                          _folder("mine", "_TMvault_enrich_notes"), _folder("own", "_TMvault_restore", "inbox")]])
+    tree = asyncio.run(_client().get_mail_folder_tree("u1"))
+    assert dict(tree) == {"inbox": "/Inbox", "del": "/Deleted Items", "mine": "/_TMvault_enrich_notes", "own": "/Inbox/_TMvault_restore"}
+    assert sorted(f["items"] for f in tree.preview_copies) == [3, 48] and tree.excluded == []

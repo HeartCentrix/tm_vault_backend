@@ -23,7 +23,7 @@ GIVEN = {
     "_backup_sp_rest_row": ("SHAREPOINT_FILE", "SHAREPOINT_FOLDER", "SHAREPOINT_LIST_ITEM"),
     "_store_metadata_blob": ("COPILOT", "RESOURCE_GROUP", "DYNAMIC_GROUP"),   # _HANDLER_TABLE's rest: the resource's type
     "_one": ("GROUP_MAILBOX_ATTACHMENT",),                                    # group_post_attachments.TYPE
-    "_item_values": ("ARCHIVE_ITEM",), "_apply": ("ARCHIVE_ATTACHMENT",),     # archive_capture, archive_enrichment
+    "_item_values": ("ARCHIVE_ITEM",), "_attachment_row": ("ARCHIVE_ATTACHMENT",),     # archive_capture, archive_enrichment
 }
 FIRST_VALUE_OF = {"_put", "_persist_batch"}
 

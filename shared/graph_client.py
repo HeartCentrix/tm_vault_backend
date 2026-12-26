@@ -462,15 +462,20 @@ def _graph_error_trailer(body: bytes) -> bool:
 # the chats are backed up as chats. A translated folder name does not match and is backed up: a copy too many, no loss.
 _TEAMS_COPY_FOLDERS = {"/TeamsMessagesData", "/Conversation History/Team Chat"}   # since 2020, and before
 
+# Builds up to this one read archive items by copying them into such a folder of the user's mailbox for a while. The name is
+# only ours; a folder that a crash left behind still holds copies of what the archive's backup has.
+_PREVIEW_FOLDER = re.compile(r"_TMvault_enrich_[0-9a-f]{8}(_\d+)?_[0-9a-f]{6}")
+
 
 class MailFolderTree(dict):
     """folder id -> path (or stats). ``excluded``: the service folders left out with their subfolders, [{path, items}],
-    for the caller to name in the snapshot's details. ``hidden``: path -> items of the hidden folders and all below them.
+    for the caller to name in the snapshot's details; ``preview_copies``: the same for our own (_PREVIEW_FOLDER). ``hidden``: path -> items of the hidden folders and all below them.
     ``items_in``: path -> Microsoft's item count of every folder listed."""
 
     def __init__(self):
         super().__init__()
         self.excluded: List[Dict[str, Any]] = []
+        self.preview_copies: List[Dict[str, Any]] = []
         self.hidden: Dict[str, int] = {}
         self.items_in: Dict[str, int] = {}
 
@@ -478,6 +483,9 @@ class MailFolderTree(dict):
         self.items_in[path] = int(folder.get("totalItemCount") or 0)
         if folder.get("isHidden") or any(path.startswith(h + "/") for h in self.hidden):   # parents come first
             self.hidden[path] = int(folder.get("totalItemCount") or 0)
+        if _PREVIEW_FOLDER.fullmatch(str(folder.get("displayName") or "")):
+            self.preview_copies.append({"path": path, "items": int(folder.get("totalItemCount") or 0)})
+            return True
         if not folder.get("isHidden") or path not in _TEAMS_COPY_FOLDERS:
             return False
         self.excluded.append({"path": path, "items": int(folder.get("totalItemCount") or 0)})

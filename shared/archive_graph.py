@@ -9,12 +9,10 @@ only way a TB-scale, 3k-user archive sweep stays throttle-free.
 
 Design (see the archive-backup design decision):
   * Backup unit = the opaque ``exportItems`` blob, stored 1:1 (restore-grade).
-    The blob is Microsoft-opaque MAPI FastTransfer — **do not parse it**
-    (HTML bodies + attachments live in separate MAPI props, not the embedded
-    MIME; Exchange-origin items have no MIME at all). Restore replays the blob
-    verbatim via ``createImportSession`` — the only lossless round-trip.
-  * Export to EML/MBOX/PST is a separate restore-to-staging step, never a parse
-    of this blob.
+    Restore replays the blob verbatim via ``createImportSession`` — the only
+    lossless round-trip.
+  * Preview and export to EML/MBOX/PST read the stored blob (shared/archive_fts.py);
+    nothing is copied into a mailbox for them.
 
 Archive support is ``/beta`` today; ``ARCHIVE_GRAPH_VERSION`` flips to ``v1.0``
 at GA with no code change. The whole workload is gated by ``ARCHIVE_BACKUP_ENABLED``
@@ -53,9 +51,7 @@ def _batches(ids: List[str], n: int = EXPORT_BATCH_MAX) -> Iterator[List[str]]:
 
 async def get_mailbox_ids(gc, user_id: str, *, version: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
     """Return ``(primary_mailbox_id, archive_mailbox_id)`` in one call.
-    ``/settings/exchange`` carries both; either may be ``None``. The primary id
-    is the staging target for archive→EML/MBOX/PST export (opaque blobs are
-    imported into the primary, which the STANDARD mail API can read back)."""
+    ``/settings/exchange`` carries both; either may be ``None``."""
     j = await gc._get(f"{_base(version)}/users/{user_id}/settings/exchange") or {}
     return (j.get("primaryMailboxId") or None), (j.get("inPlaceArchiveMailboxId") or None)
 
@@ -69,7 +65,7 @@ async def get_archive_mailbox_id(gc, user_id: str, *, version: Optional[str] = N
 
 
 async def get_primary_mailbox_id(gc, user_id: str, *, version: Optional[str] = None) -> Optional[str]:
-    """Return the user's PRIMARY mailbox id (the archive→export staging target)."""
+    """Return the user's PRIMARY mailbox id."""
     primary, _archive = await get_mailbox_ids(gc, user_id, version=version)
     return primary
 
@@ -152,10 +148,7 @@ async def create_import_session(gc, mailbox_id: str, *, version: Optional[str] =
 
     The ``import_url`` is a preauthenticated ``outlook.office365.com`` URL (its
     auth token is embedded and expires at ``expiration_iso``) — POST items to it
-    with **no** Authorization header. Restore replays a blob into the SAME
-    mailbox; the export-to-staging bridge imports into a PRIMARY/recovery mailbox
-    (standard-Graph-readable) instead of the archive, since the standard mail API
-    can't read the archive back out."""
+    with **no** Authorization header. Restore replays a blob."""
     j = await gc._post(
         f"{_base(version)}/admin/exchange/mailboxes/{mailbox_id}/createImportSession", {}
     )
