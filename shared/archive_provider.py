@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from contextlib import AsyncExitStack, asynccontextmanager
 import tempfile
 from urllib.parse import urlsplit
@@ -12,6 +13,17 @@ import httpx
 from shared.archive_capture import canonical_base, ArchivePageError
 from shared.exclusion_side import BUSY_CODE
 from shared.provider_read import ProviderReadBudget, ProviderReadError, _identifier
+
+logger = logging.getLogger(__name__)
+
+# exportItems answers 200 first and reads the items while it writes: the stream can stop inside an item, or go on with
+# the error Exchange met there ("data":"QUJD{"error":{...). Seen live 2026-12-26: ten items, all fine when asked again.
+_BROKEN = frozenset('archive_export_' + kind for kind in
+                    ('truncated', 'invalid_base64', 'invalid_escape', 'invalid_string', 'malformed_envelope'))
+
+
+class BrokenExport(ProviderReadError):
+    """A 200 answer that cannot be read to its end. It says nothing about any one item: ask again, for fewer."""
 
 
 class ArchiveExportOversize(ProviderReadError):
@@ -74,14 +86,17 @@ async def _request_export(graph, url, ids, *, timeout, read_body):
         except httpx.TransportError:
             retry = ProviderReadError('archive_export_transport', attempts=budget.attempts)
         except ProviderReadError as error:
-            # A body cut off inside a JSON string is a dropped stream, not a bad item (TM: one 69 MB item).
-            if error.stage != 'archive_export_truncated':
+            if error.stage not in _BROKEN:
                 raise
-            retry = ProviderReadError('archive_export_truncated', attempts=budget.attempts)
+            retry = BrokenExport(error.stage, code=error.code, attempts=budget.attempts)
+            if len(ids) > 1:
+                raise retry from None      # the caller splits the request
         if retry is not None:
             # Close the response, client context and physical admission before delay.
             try:
                 delay = budget.retry_delay(retry)
+            except BrokenExport:
+                raise                      # this item's trouble, not the turn's
             except ProviderReadError:
                 from shared.provider_runtime import current_execution, defer_provider
                 if current_execution() is not None:
@@ -137,7 +152,13 @@ async def export_items_spooled(graph, url, ids, *, timeout, metadata_limit=4 * 1
                         async for chunk in response.aiter_bytes(chunk_size=65536):
                             parser.feed(chunk)
                         result = parser.finish()
-                except BaseException:
+                except BaseException as error:
+                    if getattr(error, 'stage', None) in _BROKEN:
+                        where = parser.where()
+                        error.code = where['error_code']
+                        logger.warning('[ARCHIVE] archive_export_broken stage=%s items=%d announced=%s encoding=%s request_id=%s %s',
+                            error.stage, len(ids), response.headers.get('Content-Length'), response.headers.get('Content-Encoding'),
+                            _identifier(response.headers.get('request-id')), ' '.join(f'{k}={v}' for k, v in where.items()))
                     try:
                         if attempt is not None:
                             attempt.cleanup()
