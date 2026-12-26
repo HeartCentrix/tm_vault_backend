@@ -95,3 +95,40 @@ async def test_owned_operation_retries_complete_existing_transaction_context(dat
     assert len(delays) == 1 and 0.05 <= delays[0] <= 0.5
     async with database() as observer:
         assert (await observer.execute(text("SELECT key,attempt FROM results"))).all() == [("legacy-owned", 2)]
+
+
+_NO_ROOM = """DO $$ BEGIN IF current_setting('max_parallel_workers_per_gather')::int > 0 OR {always} THEN
+    RAISE EXCEPTION 'could not resize shared memory segment: No space left on device' USING ERRCODE='{sqlstate}'; END IF; END $$"""
+
+
+@pytest.mark.parametrize("sqlstate", ["53100", "53200"])
+async def test_a_transaction_without_room_for_a_parallel_query_runs_again_without_one(database, sqlstate):
+    """PostgreSQL in a container often has 64 MB of shared memory, and every pooled connection that ever ran a parallel
+    query keeps about one of them (Railway 2026-12-26). The same statement needs none when it runs alone."""
+    retry_module = importlib.import_module("shared.db_retry")
+    sessions = []
+
+    async def operation(session):
+        sessions.append(session)
+        await session.execute(text("INSERT INTO results VALUES ('logical-write',:attempt)"), {"attempt": len(sessions)})
+        await session.execute(text(_NO_ROOM.format(always=False, sqlstate=sqlstate)))
+        return "committed"
+    assert await retry_module.run_db_transaction(database, operation) == "committed"
+    async with database() as observer:
+        assert (await observer.execute(text("SELECT key,attempt FROM results"))).all() == [("logical-write", 2)]
+        assert int(await observer.scalar(text("SHOW max_parallel_workers_per_gather"))) > 0   # for that transaction only
+
+
+async def test_a_database_that_is_really_full_is_not_asked_again_and_again(database):
+    retry_module = importlib.import_module("shared.db_retry")
+    sessions = []
+
+    async def operation(session):
+        sessions.append(session)
+        await session.execute(text("INSERT INTO results VALUES ('never-committed',1)"))
+        await session.execute(text(_NO_ROOM.format(always=True, sqlstate="53100")))
+    with pytest.raises(DBAPIError) as failure:
+        await retry_module.run_db_transaction(database, operation)
+    assert failure.value.orig.sqlstate == "53100" and len(sessions) == 2
+    async with database() as observer:
+        assert await observer.scalar(text("SELECT count(*) FROM results")) == 0
